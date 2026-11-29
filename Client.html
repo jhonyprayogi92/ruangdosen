@@ -1,0 +1,1200 @@
+<script>
+// RuangDosen 2.3: HTML-safe string construction for Apps Script.
+// RuangDosen 2.3: HTML-safe string construction for Apps Script.
+'use strict';
+
+const $ = s => document.querySelector(s),
+  esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;",
+    "\u003c": "&lt;",
+    "\u003e": "&gt;",
+    "\"": "&quot;",
+    "'": "&#39;"
+  })[c]);
+const labels = {
+  "Pendidikan": "Teaching",
+  "Penelitian": "Research",
+  "Pengabdian": "Community service",
+  "Lain-lain": "Other",
+  "Belum Dimulai": "Not started",
+  "Berjalan": "In progress",
+  "Menunggu": "Waiting",
+  "Terhambat": "Blocked",
+  "Selesai": "Completed",
+  "Dibatalkan": "Cancelled",
+  "Rendah": "Low",
+  "Sedang": "Medium",
+  "Tinggi": "High",
+  "Dibuat": "Created",
+  "Pembaruan": "Updated",
+  "Diarsipkan": "Archived",
+  "Dipulihkan": "Restored",
+  "Tenggat dikirim ke Google Calendar": "Deadline exported to Calendar"
+};
+const tr = v => labels[v] || v;
+const state = {
+  token: "",
+  epoch: 0,
+  data: null,
+  page: "Dashboard",
+  selected: "",
+  history: [],
+  draft: null,
+  requestId: "",
+  busy: false,
+  query: "",
+  field: "",
+  status: "",
+  mail: null,
+  message: null,
+  month: "",
+  calendar: null,
+  plan: null,
+  topic: "",
+  urgent: false,
+  calendarDay: "",
+  calendarView: "Month",
+  calendarLoading: false,
+  calendarError: "",
+  activitySelected: "",
+  activityFilter: "",
+  activityQuery: "",
+  activityScope: "active",
+  activityDraft: null,
+  pageNo: 0
+};
+const pages = [["Dashboard", "Action Center", "dashboard"], ["Targets", "Target", "target"], ["Education", "Pendidikan", "education"], ["Research", "Penelitian", "research"], ["Activities", "Activities", "activities"], ["Tasks", "To-do list", "tasks"], ["Planner", "Planner", "planner"], ["Calendar", "Calendar", "calendar"], ["Email", "Email", "email"], ["Archive", "Archive", "archive"], ["Settings", "Settings", "settings"]];
+const icon = name => "\u003csvg class=\"nav-icon\" aria-hidden=\"true\"\u003e\u003cuse href=\"#icon-" + name + "\"\u003e\u003c/use\u003e\u003c/svg\u003e";
+const button = (text, attrs = "", primary = false) => "\u003cbutton class=\"button " + (primary ? "primary" : "") + "\" " + attrs + "\u003e" + text + "\u003c/button\u003e";
+const options = (arr, val) => arr.map(v => "\u003coption value=\"" + esc(v) + "\" " + (v === val ? "selected" : "") + "\u003e" + esc(tr(v)) + "\u003c/option\u003e").join("");
+const date = v => v ? new Intl.DateTimeFormat("en-GB", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  timeZone: "Asia/Jakarta"
+}).format(new Date(v.length === 10 ? v + "T00:00:00+07:00" : v)) : "No date";
+const time = v => new Intl.DateTimeFormat("en-GB", {
+  hour: "2-digit",
+  minute: "2-digit",
+  timeZone: "Asia/Jakarta"
+}).format(new Date(v));
+const hours = m => "" + Math.round(m / 6) / 10 + " h";
+const open = t => !t.archived && !["Selesai", "Dibatalkan"].includes(t.status);
+const safeLink = v => /^https:\/\/[^\s<>"']+$/i.test(v || "") ? v : "#";
+const addDays = (day, n) => {
+  const d = new Date(day + "T00:00:00Z");
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+function notice(message = "", error = false) {
+  $("#notice").className = message ? "notice" + (error ? " error" : "") : "";
+  $("#notice").textContent = message;
+}
+function rawRpc(name, ...args) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const rpcTimeout=name==="api"&&args[1]==="generateTargetPlanAI"?180000:45000;
+    const timer = setTimeout(() => finish(reject, new Error("The request timed out. AI may still be processing; wait before retrying. Check Apps Script Executions if needed.")), rpcTimeout);
+    function finish(fn, v) {
+      if (!done) {
+        done = true;
+        clearTimeout(timer);
+        fn(v);
+      }
+    }
+    try {
+      google.script.run.withSuccessHandler(v => finish(resolve, v)).withFailureHandler(e => finish(reject, new Error(e.message || String(e))))[name](...args);
+    } catch (e) {
+      finish(reject, e);
+    }
+  });
+}
+async function rpc(name, ...args) {
+  const epoch = state.epoch;
+  try {
+    const result = await rawRpc("api", state.token, name, args);
+    if (epoch !== state.epoch) throw new Error("Session closed.");
+    return result;
+  } catch (e) {
+    if (/SESSION_EXPIRED/.test(e.message) && epoch === state.epoch) lockScreen("Your session expired. Enter your PIN again.");
+    throw e;
+  }
+}
+async function busy(fn) {
+  if (state.busy) return;
+  state.busy = true;
+  document.body.classList.add("busy");
+  try {
+    await fn();
+  } catch (e) {
+    if (state.token) notice(e.message, true);else $("#login-error").textContent = e.message;
+  } finally {
+    state.busy = false;
+    document.body.classList.remove("busy");
+  }
+}
+function lockScreen(message = "") {
+  state.epoch++;
+  state.token = "";
+  state.data = null;
+  state.academics=null;state.academicDraft=null;state.academicSelected="";state.academicQuery="";
+  state.targets=[];state.targetDraft=null;state.targetSelected="";
+  state.activityDraft = null;
+  state.activitySelected = "";
+  state.activityFilter = "";
+  state.activityQuery = "";
+  state.activityScope = "active";
+  state.calendarDay = "";
+  state.calendarView = "Month";
+  state.calendarError = "";
+  state.calendarLoading = false;
+  state.mail = null;
+  state.message = null;
+  state.calendar = null;
+  state.overviewCalendar = null;
+  state.plan = null;
+  state.draft = null;
+  state.history = [];
+  state.selected = "";
+  state.page = "Dashboard";
+  state.query = "";
+  state.field = "";
+  state.status = "";
+  state.topic = "";
+  state.urgent = false;
+  $("#main").innerHTML = "";
+  $("#profile").textContent = "";
+  $("#nav").innerHTML = "";
+  notice();
+  $("#app-shell").hidden = true;
+  $("#login-screen").hidden = false;
+  $("#pin").value = "";
+  $("#login-error").textContent = message;
+  $("#pin").focus();
+}
+function sidebar(collapsed) {
+  $("#app-shell").classList.toggle("collapsed", collapsed);
+  $("#sidebar-toggle").setAttribute("aria-expanded", String(!collapsed));
+  $("#brand-expand").setAttribute("aria-expanded", String(!collapsed));
+  try {
+    localStorage.setItem("rd-sidebar", collapsed ? "1" : "0");
+  } catch (e) {}
+}
+$("#sidebar-toggle").addEventListener("click", () => sidebar(!$("#app-shell").classList.contains("collapsed")));
+$("#brand-expand").addEventListener("click", () => sidebar(false));
+$("#lock-button").addEventListener("click", () => {
+  const token = state.token;
+  lockScreen();
+  rawRpc("logout", token).catch(() => {});
+});
+function unlockWorkspace(e) {
+  e.preventDefault();
+  if (!window.__rdClientReady || !$("#pin").reportValidity()) return;
+  busy(async () => {
+    const pin = $("#pin").value;
+    $("#pin").value = "";
+    $("#login-error").textContent = "Unlocking…";
+    try {
+      const login = await rawRpc("login", pin);
+      state.token = login.token;
+      const epoch = state.epoch;
+      setTimeout(() => {
+        if (epoch === state.epoch && state.token) lockScreen("Your session expired.");
+      }, Math.max(0, login.expiresAt - Date.now()));
+      $("#login-screen").hidden = true;
+      $("#app-shell").hidden = false;
+      await boot();
+    } catch (err) {
+      lockScreen(err.message);
+    }
+  });
+}
+$("#unlock-button").addEventListener("click", unlockWorkspace);
+$("#pin").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") unlockWorkspace(e);
+});
+async function boot() {
+  $("#main").innerHTML = "\u003cdiv class=\"empty\"\u003eLoading your workspace…\u003c/div\u003e";
+  try {
+    state.data = await rpc("getBootstrap");
+    state.data.activities ||= [];
+    state.targets = await rpc("getTargets");
+    state.calendarDay = state.data.today;
+    state.month = state.data.today.slice(0, 7);
+    $("#last-loaded").textContent = "Updated " + date(new Date().toISOString());
+    notice();
+    render();
+  } catch (e) {
+    if (state.token) {
+      notice(e.message, true);
+      $("#main").innerHTML = button("Try again", "data-action=\"boot\"");
+    } else throw e;
+  }
+}
+function nav() {
+  const current = ["ActivityForm", "ActivityDetail"].includes(state.page) ? "Activities" : ["Form", "Detail"].includes(state.page) ? "Tasks" : state.page === "Message" ? "Email" : state.page;
+  $("#nav").innerHTML = pages.filter(p => !["Archive", "Settings"].includes(p[0])).map(([p, label, i]) => "\u003cbutton data-page=\"" + p + "\" class=\"" + (p === current ? "active" : "") + "\" aria-label=\"" + label + "\" title=\"" + label + "\" " + (p === current ? "aria-current=\"page\"" : "") + "\u003e" + icon(i) + "\u003cspan class=\"nav-label\"\u003e" + (p === "Dashboard" ? "Today" : label) + "\u003c/span\u003e\u003c/button\u003e").join("") + ("\u003cbutton class=\"mobile-more " + (["More", "Targets", "Education", "Research", "Planner", "Email"].includes(current) ? "active" : "") + "\" data-page=\"More\" aria-label=\"More\"\u003e" + icon("more") + "\u003cspan class=\"nav-label\"\u003eMore\u003c/span\u003e\u003c/button\u003e");
+  $("#breadcrumb").textContent = pages.find(p => p[0] === current)?.[1] || current;
+}
+const heading = (title, sub, add = true) => "\u003cdiv class=\"heading\"\u003e\u003cdiv\u003e\u003ch1\u003e" + esc(title) + "\u003c/h1\u003e\u003cp\u003e" + esc(sub) + "\u003c/p\u003e\u003c/div\u003e" + (add ? button("+ New task", "data-action=\"new\"", true) : "") + "\u003c/div\u003e";
+const pill = t => "\u003cspan class=\"pill " + (t.status === "Terhambat" ? "danger" : t.status === "Selesai" ? "done" : "") + "\"\u003e" + esc(tr(t.status)) + "\u003c/span\u003e";
+function rank(t) {
+  let score = {
+      Tinggi: 30,
+      Sedang: 15,
+      Rendah: 5
+    }[t.priority] || 0,
+    reasons = [];
+  if (t.priority === "Tinggi") reasons.push("High impact");
+  if (t.due) {
+    const d = Math.round((new Date(t.due + "T00:00:00Z") - new Date(state.data.today + "T00:00:00Z")) / 86400000);
+    if (d < 0) {
+      score += 100;
+      reasons.push("Overdue");
+    } else if (d <= 2) {
+      score += 65;
+      reasons.push("Due within 2 days");
+    } else if (d <= 7) {
+      score += 35;
+      reasons.push("Due this week");
+    }
+  }
+  if (t.status === "Terhambat") {
+    score += 20;
+    reasons.push("Needs unblocking");
+  }
+  if (t.status === "Menunggu" && t.followUpDate && t.followUpDate <= state.data.today) {
+    score += 45;
+    reasons.push("Follow-up is due");
+  }
+  if (t.remainingMinutes > 0 && t.remainingMinutes <= 30) {
+    score += 10;
+    reasons.push("Quick action");
+  }
+  return {
+    score,
+    reasons: reasons.length ? reasons : ["Regular priority"]
+  };
+}
+function ranked() {
+  return state.data.tasks.filter(open).sort((a, b) => rank(b).score - rank(a).score || (a.due || "9999").localeCompare(b.due || "9999") || a.id.localeCompare(b.id));
+}
+function taskRowBase(t, reason = false) {
+  return "\u003carticle class=\"task-row\"\u003e\u003cdiv\u003e\u003cbutton class=\"title-button\" data-open=\"" + esc(t.id) + "\"\u003e" + esc(t.title) + "\u003c/button\u003e\u003cdiv class=\"meta\"\u003e\u003cspan\u003e" + esc(tr(t.field)) + "\u003c/span\u003e" + pill(t) + "\u003cspan\u003eDue " + date(t.due) + "\u003c/span\u003e\u003c/div\u003e\u003cp class=\"next-action\"\u003e" + esc(t.next || "Define your next action.") + "\u003c/p\u003e" + (reason ? "\u003csmall\u003e" + esc(rank(t).reasons.join(" · ")) + " · Score " + rank(t).score + "\u003c/small\u003e" : "") + "\u003c/div\u003e\u003cdiv\u003e\u003cstrong\u003e" + t.progress + "%\u003c/strong\u003e\u003csmall class=\"block\"\u003e" + hours(t.remainingMinutes ?? 60) + " remaining\u003c/small\u003e\u003c/div\u003e" + taskShortcuts(t) + "\u003c/article\u003e";
+}
+function dashboard() {
+  const tasks=state.data.tasks.filter(open).sort((a,b)=>rank(b).score-rank(a).score), top=tasks[0];
+  const activities=state.data.activities.filter(a=>!["Selesai","Dibatalkan"].includes(a.status));
+  const stats='\u003cdiv class="focus-stats">\u003cdiv><strong>'+tasks.length+'</strong>\u003cspan>open to-dos\u003c/span>\u003c/div>\u003cdiv><strong>'+activities.length+'</strong>\u003cspan>active activities\u003c/span>\u003c/div>\u003cdiv><strong>'+tasks.filter(t=>t.due&&t.due<state.data.today).length+'</strong>\u003cspan>overdue\u003c/span>\u003c/div>\u003c/div>';
+  const focus='\u003csection class="focus-card">\u003csmall class="eyebrow">YOUR NEXT STEP\u003c/small>\u003ch2>'+esc(top?top.title:'Make room for what matters.')+'\u003c/h2>\u003cp>'+esc(top?(top.next||'Choose one clear action to move this forward.'):'Add your first to-do to begin.')+'\u003c/p>\u003cdiv class="panel-top">\u003csmall>'+ (top?date(top.due):'A little more clarity.')+'\u003c/small>'+button(top?'Open to-do':'New to-do',top?'data-open="'+esc(top.id)+'"':'data-action="new"')+'\u003c/div>\u003c/section>';
+  const cards=activities.slice(0,3).map(a=>{const summary=activitySummary(a.id);return '\u003cbutton class="panel mini-activity" data-activity="'+esc(a.id)+'">\u003csmall>'+esc(tr(a.field))+'\u003c/small>\u003ch3>'+esc(a.title)+'\u003c/h3>\u003cdiv class="track">\u003cdiv class="fill" style="width:'+summary.progress+'%">\u003c/div>\u003c/div>\u003cdiv class="meta">'+summary.done+' of '+summary.count+' to-dos · '+summary.progress+'%\u003c/div>\u003c/button>';}).join('');
+  return '\u003cdiv class="focus-dashboard">\u003cp class="dashboard-date">'+date(state.data.today)+'\u003c/p>'+heading('A little more clarity.','Welcome back, Joni. Let’s make room for what matters.')+stats+'\u003cdiv class="focus-columns">\u003csection>'+focus+(top&&top.followUpDate&&top.followUpDate<=state.data.today?'\u003cp class="pill warn">Follow up now\u003c/p>':'')+tasks.slice(1,4).map(t=>taskRow(t,true)).join('')+'\u003c/section>\u003csection class="focus-agenda">'+overview()+'\u003c/section>\u003c/div>'+ (cards?'\u003cdiv class="panel-top">\u003ch2>In progress\u003c/h2>'+button('All activities','data-page="Activities"')+'\u003c/div>\u003cdiv class="focus-activities">'+cards+'\u003c/div>':'')+'\u003c/div>';
+}
+function overview() {
+  const day = state.data.today;
+  const agenda = (state.overviewCalendar?.events || []).filter(e => {
+    const start = e.allDay ? e.start : new Intl.DateTimeFormat("en-CA", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      timeZone: "Asia/Jakarta"
+    }).format(new Date(e.start));
+    return start <= day && (e.allDay ? e.end > day : Date.parse(e.end) > Date.parse(day + "T00:00:00+07:00"));
+  });
+  return "\u003csection class=\"panel\"\u003e\u003cdiv class=\"panel-top\"\u003e\u003ch2\u003eEmail & today's agenda\u003c/h2\u003e" + button("Sync email & agenda", "data-action=\"overview\"") + "\u003c/div\u003e\u003cdiv class=\"grid\"\u003e\u003cdiv\u003e\u003ch3\u003ePriority inbox\u003c/h3\u003e" + (state.mail ? state.mail.messages.slice(0, 3).map(m => "\u003carticle class=\"event\"\u003e\u003cbutton class=\"title-button\" data-mail=\"" + esc(m.id) + "\"\u003e" + esc(m.subject) + "\u003c/button\u003e\u003csmall class=\"block\"\u003e" + (m.urgent ? "Urgent · " : "") + esc(m.topics.join(", ")) + "\u003c/small\u003e\u003c/article\u003e").join("") || "\u003cp\u003eNo matching messages.\u003c/p\u003e" : "\u003cp\u003eSync to review priority messages.\u003c/p\u003e") + "\u003c/div\u003e\u003cdiv\u003e\u003ch3\u003eToday\u003c/h3\u003e" + (state.overviewCalendar ? agenda.slice(0, 6).map(e => "\u003carticle class=\"event\"\u003e\u003cstrong\u003e" + esc(e.title) + "\u003c/strong\u003e\u003csmall\u003e" + (e.allDay ? "All day" : time(e.start) + "–" + time(e.end)) + "\u003c/small\u003e\u003c/article\u003e").join("") || "\u003cp\u003eNo calendar events today.\u003c/p\u003e" : "\u003cp\u003eSync to see today’s events.\u003c/p\u003e") + "\u003c/div\u003e\u003c/div\u003e\u003c/section\u003e";
+}
+async function loadOverview() {
+  const results = await Promise.allSettled([rpc("getPriorityEmails", ""), rpc("getCalendarMonth", state.data.today.slice(0, 7))]);
+  if (!state.token) return;
+  const errors = [];
+  if (results[0].status === "fulfilled") state.mail = results[0].value;else errors.push("Email: " + results[0].reason.message);
+  if (results[1].status === "fulfilled") state.overviewCalendar = results[1].value;else errors.push("Calendar: " + results[1].reason.message);
+  render();
+  notice(errors.length ? errors.join(" · ") : "Email and agenda updated.", !!errors.length);
+}
+function listingBase() {
+  let tasks = state.data.tasks.filter(t => !!t.archived === (state.page === "Archive")).filter(t => !state.activityFilter || (state.activityFilter === "unassigned" ? !t.activityId : t.activityId === state.activityFilter)).filter(t => !state.field || t.field === state.field).filter(t => !state.status || t.status === state.status).filter(t => [t.title, t.description, t.next, t.issue, t.waitingFor, t.period].join(" ").toLowerCase().includes(state.query.toLowerCase())).sort((a, b) => rank(b).score - rank(a).score);
+  const total = Math.max(1, Math.ceil(tasks.length / 20));
+  state.pageNo = Math.min(state.pageNo, total - 1);
+  return heading(state.page === "Archive" ? "Archive" : "To-do list", "Every commitment, with a clear next action.", state.page !== "Archive") + ("\u003cdiv class=\"filters\"\u003e\u003cinput id=\"search\" aria-label=\"Search tasks\" placeholder=\"Search tasks, notes or follow-ups…\" value=\"" + esc(state.query) + "\"\u003e\u003cselect id=\"field\" aria-label=\"Work area\"\u003e\u003coption value=\"\"\u003eAll work areas\u003c/option\u003e" + options(state.data.fields, state.field) + "\u003c/select\u003e\u003cselect id=\"status\" aria-label=\"Status\"\u003e\u003coption value=\"\"\u003eAll statuses\u003c/option\u003e" + options(state.data.statuses, state.status) + "\u003c/select\u003e\u003c/div\u003e\u003csection class=\"panel\"\u003e\u003cdiv class=\"panel-top\"\u003e\u003ch2\u003e" + tasks.length + " tasks\u003c/h2\u003e\u003csmall\u003eSorted by dynamic priority\u003c/small\u003e\u003c/div\u003e" + (workCollection(tasks.slice(state.pageNo * 20, state.pageNo * 20 + 20),"task") || "\u003cdiv class=\"empty\"\u003eNo matching tasks.\u003c/div\u003e") + "\u003cdiv class=\"pager\"\u003e" + button("Previous", "data-pager=\"-1\" " + (state.pageNo === 0 ? "disabled" : "")) + "\u003cspan\u003e" + (state.pageNo + 1) + " / " + total + "\u003c/span\u003e" + button("Next", "data-pager=\"1\" " + (state.pageNo === total - 1 ? "disabled" : "")) + "\u003c/div\u003e\u003c/section\u003e");
+}
+function current() {
+  return state.data.tasks.find(t => t.id === state.selected);
+}
+function detailBase() {
+  const t = current();
+  return heading(t.title, tr(t.field) + " · " + tr(t.priority) + " impact", false) + ("\u003csection class=\"panel\"\u003e" + pill(t) + "\u003cp class=\"pre\"\u003e" + esc(t.description) + "\u003c/p\u003e\u003cdiv class=\"detail-meta\"\u003e\u003cdiv\u003e\u003csmall\u003eProgress\u003c/small\u003e\u003cstrong\u003e" + t.progress + "%\u003c/strong\u003e\u003c/div\u003e\u003cdiv\u003e\u003csmall\u003eDue date\u003c/small\u003e" + date(t.due) + "\u003c/div\u003e\u003cdiv\u003e\u003csmall\u003eRemaining effort\u003c/small\u003e" + hours(t.remainingMinutes ?? 60) + "\u003c/div\u003e\u003cdiv\u003e\u003csmall\u003eAcademic period\u003c/small\u003e" + esc(t.period || "Not set") + "\u003c/div\u003e\u003c/div\u003e\u003cdiv class=\"actions\"\u003e" + (t.archived ? button("Restore", "data-action=\"restore\"") : button("Edit task", "data-edit=\"" + esc(t.id) + "\"", true)) + (!t.archived && t.due ? button("Export deadline to Calendar", "data-action=\"export\"") : "") + (!t.archived && !open(t) ? button("Archive", "data-action=\"archive\"") : "") + button("Back to tasks", "data-page=\"Tasks\"") + "\u003c/div\u003e\u003c/section\u003e\u003cdiv class=\"grid detail-grid\"\u003e\u003csection\u003e\u003cdiv class=\"callout\"\u003e\u003ch2\u003eNext action\u003c/h2\u003e\u003cp\u003e" + esc(t.next || "Not specified") + "\u003c/p\u003e\u003csmall\u003eTarget: " + date(t.target) + "\u003c/small\u003e\u003c/div\u003e" + (t.issue ? "\u003cdiv class=\"callout\"\u003e\u003ch3\u003eCurrent blocker\u003c/h3\u003e\u003cp\u003e" + esc(t.issue) + "\u003c/p\u003e\u003c/div\u003e" : "") + (t.status === "Menunggu" ? "\u003cdiv class=\"panel\"\u003e\u003ch3\u003eWaiting for " + esc(t.waitingFor || "a response") + "\u003c/h3\u003e\u003cp\u003eSince " + date(t.waitingSince) + " · Follow up " + date(t.followUpDate) + "\u003c/p\u003e\u003c/div\u003e" : "") + "\u003csection class=\"panel\"\u003e\u003ch2\u003eChecklist\u003c/h2\u003e" + ((t.checklist || []).map(c => "\u003cp class=\"check-row\"\u003e" + (c.done ? "✓" : "○") + " " + esc(c.text) + "\u003c/p\u003e").join("") || "\u003cp\u003eNo steps yet.\u003c/p\u003e") + "\u003c/section\u003e\u003csection class=\"panel\"\u003e\u003ch2\u003eDocuments & evidence\u003c/h2\u003e" + ((t.links || []).map(l => "\u003cp\u003e\u003ca href=\"" + esc(safeLink(l.url)) + "\" target=\"_blank\" rel=\"noopener noreferrer\"\u003e" + esc(l.title) + " ↗\u003c/a\u003e\u003c/p\u003e").join("") || "\u003cp\u003eNo documents linked.\u003c/p\u003e") + (t.sourceEmailId ? "\u003cp\u003e\u003ca target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://mail.google.com/mail/u/0/#all/" + encodeURIComponent(t.sourceEmailId) + "\"\u003eSource email ↗\u003c/a\u003e\u003c/p\u003e" : "") + "\u003c/section\u003e\u003c/section\u003e\u003csection class=\"panel\"\u003e\u003ch2\u003eUpdate history\u003c/h2\u003e" + state.history.map(h => "\u003carticle class=\"event\"\u003e\u003csmall\u003e" + date(h.updatedAt) + " · " + esc(tr(h.change)) + "\u003c/small\u003e\u003cstrong\u003e" + esc(tr(h.status)) + " · " + h.progress + "%\u003c/strong\u003e\u003cp\u003e" + esc(h.next) + "\u003c/p\u003e\u003cp\u003e" + esc(h.note) + "\u003c/p\u003e\u003c/article\u003e").join("") + "\u003c/section\u003e\u003c/div\u003e");
+}
+function draft(source = {}) {
+  state.draft = {
+    activityId: state.page === "Tasks" && state.activityFilter && state.activityFilter !== "unassigned" ? state.activityFilter : "",
+    title: "",
+    description: "",
+    pic: state.data.settings.name,
+    field: "Pendidikan",
+    status: "Belum Dimulai",
+    priority: "Sedang",
+    progress: 0,
+    remainingMinutes: 60,
+    start: "",
+    due: "",
+    target: "",
+    next: "",
+    issue: "",
+    note: "",
+    cancelReason: "",
+    period: "",
+    waitingFor: "",
+    waitingSince: "",
+    followUpDate: "",
+    checklist: [],
+    links: [],
+    ...source
+  };
+  state.requestId = crypto.randomUUID();
+  state.page = "Form";
+  render();
+}
+function formBase() {
+  const t = state.draft;
+  const input = (name, title, type = "text", attrs = "") => "\u003clabel\u003e" + title + "\u003cinput name=\"" + name + "\" type=\"" + type + "\" value=\"" + esc(t[name] ?? "") + "\" " + attrs + "\u003e\u003c/label\u003e";
+  return heading(t.id ? "Update task" : "New task", "Estimate the time still needed, then define your next action.", false) + ("\u003cform id=\"task-form\" class=\"panel form\"\u003e" + input("title", "Task title", "text", "required maxlength=\"200\"") + "\u003clabel\u003eWork area\u003cselect name=\"field\"\u003e" + options(state.data.fields, t.field) + "\u003c/select\u003e\u003c/label\u003e\u003clabel class=\"full\"\u003eDescription\u003ctextarea name=\"description\" maxlength=\"5000\"\u003e" + esc(t.description) + "\u003c/textarea\u003e\u003c/label\u003e\u003clabel\u003eStatus\u003cselect name=\"status\"\u003e" + options(state.data.statuses, t.status) + "\u003c/select\u003e\u003c/label\u003e\u003clabel\u003eImpact\u003cselect name=\"priority\"\u003e" + options(["Rendah", "Sedang", "Tinggi"], t.priority) + "\u003c/select\u003e\u003c/label\u003e" + input("progress", "Progress (%)", "number", "min=\"0\" max=\"100\" required") + input("remainingMinutes", "Remaining effort (minutes)", "number", "min=\"0\" max=\"60000\" required") + input("due", "Deadline", "date") + input("start", "Start date", "date") + input("period", "Academic period") + "\u003clabel class=\"full\"\u003eNext action\u003ctextarea name=\"next\"\u003e" + esc(t.next) + "\u003c/textarea\u003e\u003c/label\u003e" + input("target", "Next action target", "date") + "\u003clabel class=\"full\"\u003eCurrent blocker\u003ctextarea name=\"issue\"\u003e" + esc(t.issue) + "\u003c/textarea\u003e\u003c/label\u003e\u003cdiv class=\"full\"\u003e\u003ch2\u003eWaiting tracker\u003c/h2\u003e\u003cp class=\"info\"\u003eUse with the Waiting status to track a reply, approval or document.\u003c/p\u003e\u003c/div\u003e" + input("waitingFor", "Waiting for (person / response)") + input("waitingSince", "Waiting since", "date") + input("followUpDate", "Follow-up date", "date") + input("cancelReason", "Cancellation reason") + "\u003clabel class=\"full\"\u003eUpdate note\u003ctextarea name=\"note\"\u003e" + esc(t.note) + "\u003c/textarea\u003e\u003c/label\u003e\u003clabel class=\"full\"\u003eChecklist — one step per line; use [x] for completed steps\u003ctextarea name=\"checklist\"\u003e" + esc((t.checklist || []).map(c => (c.done ? "[x] " : "[ ] ") + c.text).join("\n")) + "\u003c/textarea\u003e\u003c/label\u003e\u003clabel class=\"full\"\u003eDocuments / evidence — one per line: Title | https://…\u003ctextarea name=\"links\"\u003e" + esc((t.links || []).map(l => l.title + " | " + l.url).join("\n")) + "\u003c/textarea\u003e\u003c/label\u003e\u003cp id=\"form-error\" class=\"error full\" role=\"alert\"\u003e\u003c/p\u003e\u003cdiv class=\"form-footer full\"\u003e" + button("Cancel", "type=\"button\" data-page=\"Tasks\"") + button("Save task", "type=\"submit\"", true) + "\u003c/div\u003e\u003c/form\u003e");
+}
+function planner() {
+  const p = state.plan;
+  return heading("Make time for focused work.", "A seven-day plan around your existing calendar events.", false) + ("\u003csection class=\"panel\"\u003e\u003cdiv class=\"panel-top\"\u003e\u003ch2\u003eFocus planner\u003c/h2\u003e" + button(p ? "Generate a new plan" : "Generate my plan", "data-action=\"plan\"", true) + "\u003c/div\u003e\u003cp\u003eSuggestions use your work hours, remaining effort and dynamic priorities. Each block is saved only when you select “Add to Calendar”.\u003c/p\u003e\u003cp class=\"info\"\u003eCalendar: " + esc(state.data.settings.calendarId) + " · Asia/Jakarta. Waiting and blocked tasks need attention before scheduling. Only this selected calendar is checked.\u003c/p\u003e\u003c/section\u003e" + (p ? "\u003cdiv class=\"stats planner-stats\"\u003e\u003cdiv class=\"stat\"\u003e\u003cspan\u003eFree time in 7 days\u003c/span\u003e\u003cb\u003e" + hours(p.availableMinutes) + "\u003c/b\u003e\u003c/div\u003e\u003cdiv class=\"stat\"\u003e\u003cspan\u003eUnbooked effort due / undated\u003c/span\u003e\u003cb\u003e" + hours(p.demandMinutes) + "\u003c/b\u003e\u003c/div\u003e\u003cdiv class=\"stat\"\u003e\u003cspan\u003eTasks needing attention\u003c/span\u003e\u003cb\u003e" + p.risks.length + "\u003c/b\u003e\u003c/div\u003e\u003c/div\u003e\u003csection class=\"panel\"\u003e\u003ch2\u003eSuggested focus sessions\u003c/h2\u003e" + (p.blocks.map((b, i) => "\u003carticle class=\"task-row\"\u003e\u003cdiv\u003e\u003cstrong\u003e" + esc(b.title) + "\u003c/strong\u003e\u003cp\u003e" + date(b.start) + " · " + time(b.start) + "–" + time(b.end) + "\u003c/p\u003e\u003c/div\u003e\u003cspan\u003e" + b.minutes + " min\u003c/span\u003e" + button(b.booked ? "Added ✓" : "Add to Calendar", "data-book=\"" + i + "\" " + (b.booked ? "disabled" : "")) + "\u003c/article\u003e").join("") || "\u003cdiv class=\"empty\"\u003eNo sessions to suggest. Check work hours, availability and task estimates.\u003c/div\u003e") + "\u003c/section\u003e\u003csection class=\"panel\"\u003e\u003ch2\u003eCapacity & follow-up risks\u003c/h2\u003e" + (p.risks.map(r => "\u003carticle class=\"event\"\u003e\u003cbutton class=\"title-button\" data-open=\"" + esc(r.id) + "\"\u003e" + esc(r.title) + "\u003c/button\u003e\u003cp\u003e" + esc(r.reason) + "\u003c/p\u003e\u003csmall\u003e" + hours(r.minutes) + " remaining\u003c/small\u003e\u003c/article\u003e").join("") || "\u003cp\u003eAll eligible work fits in the planning window.\u003c/p\u003e") + "\u003c/section\u003e" : ""));
+}
+function listing() {
+  return viewPicker("task") + listingBase().replace("\u003cdiv class=\"filters\"\u003e", "\u003cdiv class=\"filters\"\u003e\u003cselect id=\"activity-filter\" aria-label=\"Filter by activity\"\u003e\u003coption value=\"\"\u003eAll activities\u003c/option\u003e\u003coption value=\"unassigned\" " + (state.activityFilter === "unassigned" ? "selected" : "") + "\u003eUnassigned\u003c/option\u003e" + activityOptions(state.activityFilter).replace("\u003coption value=\"\"\u003eUnassigned\u003c/option\u003e", "") + "\u003c/select\u003e");
+}
+function form() {
+  return formBase().replace("\u003cform id=\"task-form\" class=\"panel form\"\u003e", "\u003cform id=\"task-form\" class=\"panel form\"\u003e\u003clabel class=\"full\"\u003eActivity\u003cselect name=\"activityId\"\u003e" + activityOptions(state.draft.activityId) + "\u003c/select\u003e\u003csmall\u003eChoose an activity or keep this as a standalone to-do.\u003c/small\u003e\u003c/label\u003e");
+}
+function detail() {
+  const t = current();
+  return detailBase().replace("\u003csection class=\"panel\"\u003e", "\u003csection class=\"panel\"\u003e\u003cdiv class=\"activity-link\"\u003e\u003csmall\u003eActivity\u003c/small\u003e" + (t.activityId ? "\u003cbutton class=\"title-button\" data-activity=\"" + esc(t.activityId) + "\"\u003e" + esc(activityName(t.activityId)) + "\u003c/button\u003e" : "\u003cspan\u003eUnassigned\u003c/span\u003e") + "\u003c/div\u003e");
+}
+function taskRow(t, reason = false) {
+  return taskRowBase(t, reason).replace("\u003cdiv class=\"meta\"\u003e", "\u003cdiv class=\"meta\"\u003e\u003cspan class=\"activity-tag\"\u003e" + esc(activityName(t.activityId)) + "\u003c/span\u003e");
+}
+function activityName(id) {
+  return (state.data.activities || []).find(a => a.id === id)?.title || "Unassigned";
+}
+function activityOptions(value) {
+  return "\u003coption value=\"\"\u003eUnassigned\u003c/option\u003e" + state.data.activities.map(a => "\u003coption value=\"" + esc(a.id) + "\" " + (a.id === value ? "selected" : "") + "\u003e" + esc(a.title) + "\u003c/option\u003e").join("");
+}
+function linkedTasks(id) {
+  return state.data.tasks.filter(t => t.activityId === id);
+}
+function activitySummary(id) {
+  const ts = linkedTasks(id).filter(t => !t.archived && t.status !== "Dibatalkan");
+  return {
+    count: ts.length,
+    done: ts.filter(t => t.status === "Selesai").length,
+    progress: ts.length ? Math.round(ts.reduce((n, t) => n + t.progress, 0) / ts.length) : 0
+  };
+}
+function activityList() {
+  const all = state.data.activities.filter(a => state.activityScope === "all" || !["Selesai", "Dibatalkan"].includes(a.status)).filter(a => (a.title + " " + a.description).toLowerCase().includes(state.activityQuery.toLowerCase())).sort((a, b) => (a.due || "9999").localeCompare(b.due || "9999"));
+  return heading("Activities", "Your upcoming and ongoing commitments, each with its own to-do list.", false) + ("\u003cdiv class=\"filters\"\u003e" + button("+ New activity", "data-action=\"new-activity\"", true) + "\u003cinput id=\"activity-search\" placeholder=\"Search activities…\" aria-label=\"Search activities\" value=\"" + esc(state.activityQuery) + "\"\u003e\u003cselect id=\"activity-scope\" aria-label=\"Activity scope\"\u003e\u003coption value=\"active\" " + (state.activityScope === "active" ? "selected" : "") + "\u003eUpcoming & ongoing\u003c/option\u003e\u003coption value=\"all\" " + (state.activityScope === "all" ? "selected" : "") + "\u003eAll activities\u003c/option\u003e\u003c/select\u003e\u003c/div\u003e" + viewPicker("activity") + workCollection(all,"activity"));
+}
+function activityDetail() {
+  const a = state.data.activities.find(a => a.id === state.activitySelected);
+  if (!a) return "\u003cdiv class=\"empty\"\u003eActivity not found.\u003c/div\u003e";
+  const s = activitySummary(a.id),
+    todos = linkedTasks(a.id).filter(t => !t.archived);
+  return heading(a.title, tr(a.field) + " · " + tr(a.status), false) + ("\u003csection class=\"panel\"\u003e\u003cp class=\"pre\"\u003e" + esc(a.description) + "\u003c/p\u003e\u003cdiv class=\"detail-meta\"\u003e\u003cdiv\u003e\u003csmall\u003eStarts\u003c/small\u003e" + date(a.start) + "\u003c/div\u003e\u003cdiv\u003e\u003csmall\u003eDue\u003c/small\u003e" + date(a.due) + "\u003c/div\u003e\u003cdiv\u003e\u003csmall\u003eCompleted to-dos\u003c/small\u003e" + s.done + " / " + s.count + "\u003c/div\u003e\u003cdiv\u003e\u003csmall\u003eAverage to-do progress\u003c/small\u003e" + s.progress + "%\u003c/div\u003e\u003c/div\u003e\u003cp class=\"info\"\u003eProgress averages non-archived, non-cancelled to-dos. Activity status is managed separately.\u003c/p\u003e\u003cdiv class=\"actions\"\u003e" + button("Edit activity", "data-edit-activity=\"" + esc(a.id) + "\"") + button("+ New to-do", "data-new-todo=\"" + esc(a.id) + "\"", true) + button("View in To-do list", "data-activity-todos=\"" + esc(a.id) + "\"") + button("All activities", "data-page=\"Activities\"") + "\u003c/div\u003e\u003c/section\u003e\u003csection class=\"panel\"\u003e\u003ch2\u003eTo-do list\u003c/h2\u003e" + (todos.map(t => taskRow(t)).join("") || "\u003cdiv class=\"empty\"\u003eNo to-dos yet. Add your first next step.\u003c/div\u003e") + "\u003c/section\u003e");
+}
+function activityDraft(source = {}) {
+  state.activityDraft = {
+    title: "",
+    description: "",
+    field: "Pendidikan",
+    status: "Belum Dimulai",
+    start: "",
+    due: "",
+    ...source
+  };
+  state.activityRequestId = crypto.randomUUID();
+  state.page = "ActivityForm";
+  render();
+}
+function activityForm() {
+  const a = state.activityDraft;
+  return heading(a.id ? "Edit activity" : "New activity", "A larger commitment that contains individual to-dos.", false) + ("\u003cform id=\"activity-form\" class=\"panel form\"\u003e\u003clabel class=\"full\"\u003eActivity title\u003cinput name=\"title\" required maxlength=\"200\" value=\"" + esc(a.title) + "\"\u003e\u003c/label\u003e\u003clabel class=\"full\"\u003eDescription\u003ctextarea name=\"description\" maxlength=\"5000\"\u003e" + esc(a.description) + "\u003c/textarea\u003e\u003c/label\u003e\u003clabel\u003eWork area\u003cselect name=\"field\"\u003e" + options(state.data.fields, a.field) + "\u003c/select\u003e\u003c/label\u003e\u003clabel\u003eStatus\u003cselect name=\"status\"\u003e" + options(state.data.statuses, a.status) + "\u003c/select\u003e\u003c/label\u003e\u003clabel\u003eStart date\u003cinput type=\"date\" name=\"start\" value=\"" + esc(a.start) + "\"\u003e\u003c/label\u003e\u003clabel\u003eDue date\u003cinput type=\"date\" name=\"due\" value=\"" + esc(a.due) + "\"\u003e\u003c/label\u003e\u003cp id=\"activity-error\" class=\"error full\" role=\"alert\"\u003e\u003c/p\u003e\u003cdiv class=\"form-footer full\"\u003e" + button("Cancel", "type=\"button\" data-page=\"Activities\"") + button("Save activity", "type=\"submit\"", true) + "\u003c/div\u003e\u003c/form\u003e");
+}
+function moreMenu() {
+  return heading("More", "Your targets, planning tools and priority email.", false) + ("\u003cdiv class=\"more-grid\"\u003e" + pages.filter(p => ["Targets", "Education", "Research", "Planner", "Email"].includes(p[0])).map(([p, label, i]) => "\u003cbutton class=\"panel\" data-page=\"" + p + "\"\u003e" + icon(i) + "\u003cstrong\u003e" + label + "\u003c/strong\u003e\u003c/button\u003e").join("") + "\u003c/div\u003e");
+}
+function calendarBounds() {
+  const day = state.calendarDay || state.data.today;
+  if (state.calendarView === "Day") return {
+    start: day,
+    end: addDays(day, 1)
+  };
+  const mon = d => addDays(d, -((new Date(d + "T00:00:00Z").getUTCDay() + 6) % 7));
+  if (state.calendarView === "Week") {
+    const start = mon(day);
+    return {
+      start,
+      end: addDays(start, 7)
+    };
+  }
+  const start = mon(day.slice(0, 7) + "-01");
+  return {
+    start,
+    end: addDays(start, 42)
+  };
+}
+function calendarEvents() {
+  const r = calendarBounds();
+  const remote = state.calendar && state.calendar.start === r.start && state.calendar.end === r.end ? state.calendar.events.map(e => ({
+    ...e,
+    source: "google"
+  })) : [];
+  const taskEvents = state.data.tasks.filter(t => open(t) && t.due && !remote.some(e => e.taskId === t.id)).map(t => ({
+    id: "todo-" + t.id,
+    title: t.title,
+    start: t.due,
+    end: addDays(t.due, 1),
+    allDay: true,
+    taskId: t.id,
+    source: "todo"
+  }));
+  const activityEvents = [];
+  state.data.activities.filter(a => !["Selesai", "Dibatalkan"].includes(a.status)).forEach(a => {
+    if (a.start) activityEvents.push({
+      id: "activity-start-" + a.id,
+      title: a.title + (a.start === a.due ? "" : " · Starts"),
+      start: a.start,
+      end: addDays(a.start, 1),
+      allDay: true,
+      activityId: a.id,
+      source: "activity"
+    });
+    if (a.due && a.due !== a.start) activityEvents.push({
+      id: "activity-due-" + a.id,
+      title: a.title + " · Due",
+      start: a.due,
+      end: addDays(a.due, 1),
+      allDay: true,
+      activityId: a.id,
+      source: "activity"
+    });
+  });
+  return [...remote, ...taskEvents, ...activityEvents].filter(e => e.allDay ? e.start < r.end && e.end > r.start : Date.parse(e.start) < Date.parse(r.end + "T00:00:00+07:00") && Date.parse(e.end) > Date.parse(r.start + "T00:00:00+07:00")).sort((a, b) => a.start.localeCompare(b.start) || a.title.localeCompare(b.title));
+}
+function overlapsDay(e, day) {
+  return e.allDay ? e.start <= day && e.end > day : Date.parse(e.start) < Date.parse(addDays(day, 1) + "T00:00:00+07:00") && Date.parse(e.end) > Date.parse(day + "T00:00:00+07:00");
+}
+function calendarChip(e, extra = "", style = "") {
+  const content = "\u003cspan\u003e" + (e.allDay ? "All day" : time(e.start)) + " · " + esc(e.title) + "\u003c/span\u003e";
+  const attrs = "class=\"cal-event " + e.source + " " + extra + "\" " + (style ? "style=\"" + style + "\"" : "") + " title=\"" + esc(e.title) + "\"";
+  if (e.activityId) return "\u003cbutton " + attrs + " data-activity=\"" + esc(e.activityId) + "\"\u003e" + content + "\u003c/button\u003e";
+  if (e.source === "todo") return "\u003cbutton " + attrs + " data-open=\"" + esc(e.taskId) + "\"\u003e" + content + "\u003c/button\u003e";
+  if (e.url) return "\u003ca " + attrs + " href=\"" + esc(safeLink(e.url)) + "\" target=\"_blank\" rel=\"noopener noreferrer\"\u003e" + content + "\u003c/a\u003e";
+  return "\u003cdiv " + attrs + "\u003e" + content + "\u003c/div\u003e";
+}
+function monthGrid(events) {
+  const r = calendarBounds(),
+    month = state.calendarDay.slice(0, 7);
+  return "\u003cdiv class=\"month-grid\" role=\"grid\" aria-label=\"Monthly calendar\"\u003e" + ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(d => "\u003cdiv class=\"cal-weekday\" role=\"columnheader\"\u003e" + d + "\u003c/div\u003e").join("") + Array.from({
+    length: 42
+  }, (_, i) => {
+    const day = addDays(r.start, i),
+      items = events.filter(e => overlapsDay(e, day));
+    return "\u003cdiv class=\"month-cell " + (day.slice(0, 7) !== month ? "outside" : "") + " " + (day === state.data.today ? "is-today" : "") + " " + (day === state.calendarDay ? "selected-day" : "") + "\" role=\"gridcell\"\u003e\u003cbutton class=\"date-number\" data-cal-day=\"" + day + "\" aria-label=\"Show " + day + "\"\u003e" + Number(day.slice(-2)) + "\u003c/button\u003e\u003cdiv class=\"cell-events\"\u003e" + items.slice(0, 3).map(e => calendarChip(e)).join("") + (items.length > 3 ? "\u003cbutton class=\"more-events\" data-cal-day=\"" + day + "\"\u003e+" + (items.length - 3) + " more\u003c/button\u003e" : "") + "\u003c/div\u003e" + (items.length ? "\u003cspan class=\"mobile-count\"\u003e" + items.length + "\u003c/span\u003e" : "") + "\u003c/div\u003e";
+  }).join("") + "\u003c/div\u003e\u003csection class=\"selected-agenda\"\u003e\u003ch2\u003e" + date(state.calendarDay) + "\u003c/h2\u003e" + (events.filter(e => overlapsDay(e, state.calendarDay)).map(e => calendarChip(e, "agenda-event")).join("") || "\u003cp class=\"info\"\u003eNo events on this day.\u003c/p\u003e") + "\u003c/section\u003e";
+}
+function timedLayout(events, day) {
+  const midnight = Date.parse(day + "T00:00:00+07:00");
+  const items = events.filter(e => !e.allDay && overlapsDay(e, day)).map(e => ({
+    event: e,
+    start: Math.max(0, (Date.parse(e.start) - midnight) / 60000),
+    end: Math.min(1440, (Date.parse(e.end) - midnight) / 60000)
+  })).sort((a, b) => a.start - b.start || a.end - b.end);
+  let group = [],
+    end = -1;
+  const result = [];
+  function flush() {
+    if (!group.length) return;
+    const cols = [];
+    group.forEach(x => {
+      let col = cols.findIndex(t => t <= x.start);
+      if (col < 0) col = cols.length;
+      cols[col] = x.end;
+      x.col = col;
+    });
+    group.forEach(x => {
+      x.cols = cols.length;
+      result.push(x);
+    });
+    group = [];
+  }
+  items.forEach(x => {
+    if (x.start >= end) {
+      flush();
+      end = -1;
+    }
+    group.push(x);
+    end = Math.max(end, x.end);
+  });
+  flush();
+  return result;
+}
+function timeGrid(events) {
+  const r = calendarBounds(),
+    count = state.calendarView === "Week" ? 7 : 1,
+    days = Array.from({
+      length: count
+    }, (_, i) => addDays(r.start, i));
+  return "\u003cdiv class=\"time-grid-scroll\"\u003e\u003cdiv class=\"time-grid " + (count === 7 ? "week-timeline" : "day-timeline") + "\" style=\"--days:" + count + "\"\u003e\u003cdiv class=\"time-corner\"\u003eJakarta\u003c/div\u003e" + days.map(day => "\u003cbutton class=\"time-day-heading " + (day === state.data.today ? "is-today" : "") + "\" data-cal-day=\"" + day + "\" data-cal-open-day=\"true\"\u003e" + new Intl.DateTimeFormat("en-GB", {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    timeZone: "UTC"
+  }).format(new Date(day + "T00:00:00Z")) + "\u003c/button\u003e").join("") + "\u003cdiv class=\"all-day-label\"\u003eAll day\u003c/div\u003e" + days.map(day => "\u003cdiv class=\"all-day-events\"\u003e" + (events.filter(e => e.allDay && overlapsDay(e, day)).map(e => calendarChip(e)).join("") || "\u003cspan class=\"muted\"\u003e—\u003c/span\u003e") + "\u003c/div\u003e").join("") + "\u003cdiv class=\"hour-labels\"\u003e" + Array.from({
+    length: 24
+  }, (_, i) => "\u003cspan style=\"top:" + i * 48 + "px\"\u003e" + String(i).padStart(2, "0") + ":00\u003c/span\u003e").join("") + "\u003c/div\u003e" + days.map(day => "\u003cdiv class=\"time-day\" aria-label=\"" + day + "\"\u003e" + timedLayout(events, day).map(x => calendarChip(x.event, "timed-event", "top:" + x.start / 60 * 48 + "px;height:" + Math.max(18, (x.end - x.start) / 60 * 48) + "px;left:calc(" + x.col / x.cols * 100 + "% + 2px);width:calc(" + 100 / x.cols + "% - 4px)")).join("") + "\u003c/div\u003e").join("") + "\u003c/div\u003e\u003c/div\u003e";
+}
+function calendar() {
+  const events = calendarEvents(),
+    r = calendarBounds(),
+    title = state.calendarView === "Month" ? new Intl.DateTimeFormat("en-GB", {
+      month: "long",
+      year: "numeric",
+      timeZone: "UTC"
+    }).format(new Date(state.calendarDay + "T00:00:00Z")) : state.calendarView === "Week" ? date(r.start) + " – " + date(addDays(r.end, -1)) : date(state.calendarDay);
+  return heading("Calendar", "Google events, activity milestones and to-do deadlines.", false) + ("\u003cdiv class=\"calendar-toolbar\"\u003e\u003cdiv class=\"view-switch\" role=\"group\" aria-label=\"Calendar view\"\u003e" + ["Month", "Week", "Day"].map(v => button(v, "data-cal-view=\"" + v + "\" aria-pressed=\"" + (state.calendarView === v) + "\"", state.calendarView === v)).join("") + "\u003c/div\u003e\u003cdiv class=\"actions\"\u003e" + button("‹", "data-cal-step=\"-1\" aria-label=\"Previous period\"") + button("Today", "data-action=\"cal-today\"") + button("›", "data-cal-step=\"1\" aria-label=\"Next period\"") + button("Sync", "data-action=\"calendar\"") + "\u003c/div\u003e\u003clabel class=\"date-picker\"\u003eGo to date\u003cinput id=\"calendar-date\" type=\"date\" value=\"" + state.calendarDay + "\" required\u003e\u003c/label\u003e\u003c/div\u003e\u003csection class=\"panel calendar-panel\"\u003e\u003cdiv class=\"panel-top\"\u003e\u003ch2\u003e" + title + "\u003c/h2\u003e\u003csmall\u003eAsia/Jakarta\u003c/small\u003e\u003c/div\u003e\u003cdiv class=\"calendar-legend\"\u003e\u003cspan class=\"source-label google\"\u003eGoogle Calendar\u003c/span\u003e\u003cspan class=\"source-label todo\"\u003eTo-do deadline\u003c/span\u003e\u003cspan class=\"source-label activity\"\u003eActivity milestone\u003c/span\u003e\u003c/div\u003e" + (state.calendarLoading ? "\u003cp class=\"info\" role=\"status\"\u003eLoading Google events…\u003c/p\u003e" : "") + (state.calendarError ? "\u003cp class=\"error\" role=\"alert\"\u003eGoogle events unavailable: " + esc(state.calendarError) + ". Local deadlines remain visible; select Sync to retry.\u003c/p\u003e" : "") + (state.calendar?.truncated ? "\u003cp class=\"error\"\u003eSome Google events were omitted because this calendar is large.\u003c/p\u003e" : "") + (state.calendarView === "Month" ? monthGrid(events) : timeGrid(events)) + "\u003c/section\u003e\u003cp class=\"info\"\u003eActivity milestones show start and due dates. To-do deadlines are all-day markers. Calendar date changes do not overwrite your to-dos.\u003c/p\u003e");
+}
+async function changeCalendar(view, day) {
+  if (view) state.calendarView = view;
+  if (day) state.calendarDay = day;
+  state.month = state.calendarDay.slice(0, 7);
+  state.calendar = null;
+  render();
+  await loadCalendar();
+}
+function email() {
+  const messages = (state.mail?.messages || []).filter(m => (!state.topic || m.topics.includes(state.topic)) && (!state.urgent || m.urgent));
+  return heading("Priority email", "Review relevant messages and turn them into actions.", false) + ("\u003cdiv class=\"filters\"\u003e" + button("Sync inbox", "data-action=\"mail\"") + "\u003cselect id=\"topic\" aria-label=\"Email topic\"\u003e\u003coption value=\"\"\u003eAll topics\u003c/option\u003e" + options(state.data.settings.rules.filter(r => r.enabled).map(r => r.name), state.topic) + "\u003c/select\u003e\u003clabel class=\"check\"\u003e\u003cinput id=\"urgent\" type=\"checkbox\" " + (state.urgent ? "checked" : "") + "\u003e Urgent only\u003c/label\u003e\u003c/div\u003e" + (state.mail?.skipped ? "\u003cp class=\"error\"\u003e" + state.mail.skipped + " messages could not be read. Try syncing again.\u003c/p\u003e" : "") + (state.mail?.decodeFallbacks ? "\u003cp class=\"info\"\u003eSome messages use a Gmail snippet because full text could not be decoded.\u003c/p\u003e" : "") + "\u003csection class=\"panel\"\u003e" + (messages.map(m => "\u003carticle class=\"mail-row\"\u003e\u003csmall\u003e" + esc(m.from) + " · " + date(m.receivedAt) + "\u003c/small\u003e\u003ch2\u003e\u003cbutton class=\"title-button\" data-mail=\"" + esc(m.id) + "\"\u003e" + esc(m.subject) + "\u003c/button\u003e\u003c/h2\u003e\u003cp\u003e" + esc(m.snippet) + "\u003c/p\u003e\u003cdiv class=\"meta\"\u003e" + (m.urgent ? "\u003cspan class=\"pill danger\"\u003eUrgent\u003c/span\u003e" : "") + m.topics.map(t => "\u003cspan class=\"pill\"\u003e" + esc(t) + "\u003c/span\u003e").join("") + (m.suggestedDue ? "\u003cspan\u003eSuggested deadline: " + date(m.suggestedDue) + "\u003c/span\u003e" : "") + "\u003c/div\u003e" + button("Review message", "data-mail=\"" + esc(m.id) + "\"") + "\u003c/article\u003e").join("") || "\u003cdiv class=\"empty\"\u003eNo matching messages. Adjust your topics in Settings or load more.\u003c/div\u003e") + (state.mail?.nextPageToken ? button("Load more", "data-action=\"mail-more\"") : "") + "\u003c/section\u003e");
+}
+function message() {
+  const m = state.message,
+    t = state.data.tasks.find(t => t.sourceEmailId === m.id);
+  return heading("Review email", "Check the suggested deadline before creating a task.", false) + ("\u003csection class=\"panel\"\u003e\u003ch2\u003e" + esc(m.subject) + "\u003c/h2\u003e\u003cp\u003e" + esc(m.from) + " · " + date(m.receivedAt) + "\u003c/p\u003e\u003cp class=\"info\"\u003eSuggested deadline: " + date(m.suggestedDue) + " · Matched topics: " + esc(m.topics.join(", ")) + "\u003c/p\u003e\u003cdiv class=\"mail-body\"\u003e" + esc(m.body) + "\u003c/div\u003e\u003cdiv class=\"actions\"\u003e" + (t ? button("Open linked task", "data-open=\"" + esc(t.id) + "\"") : button("Create task", "data-action=\"from-email\"", true)) + button("Archive conversation", "data-action=\"archive-email\"") + "\u003ca class=\"button\" target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://mail.google.com/mail/u/0/#all/" + encodeURIComponent(m.id) + "\"\u003eOpen Gmail ↗\u003c/a\u003e\u003c/div\u003e\u003cp class=\"info\"\u003eArchiving removes this conversation from the priority inbox. It remains available in Gmail All Mail. Previews contain up to 30,000 characters.\u003c/p\u003e\u003c/section\u003e");
+}
+function rule(r) {
+  return "\u003cdiv class=\"rule form\"\u003e\u003clabel\u003eTopic name\u003cinput data-key=\"name\" value=\"" + esc(r.name) + "\" required maxlength=\"80\"\u003e\u003c/label\u003e\u003clabel\u003eSender / domain\u003cinput data-key=\"sender\" value=\"" + esc(r.sender) + "\" maxlength=\"200\"\u003e\u003c/label\u003e\u003clabel class=\"full\"\u003eKeywords, separated by commas\u003cinput data-key=\"words\" value=\"" + esc(r.words) + "\" maxlength=\"600\"\u003e\u003c/label\u003e\u003clabel class=\"check\"\u003e\u003cinput data-key=\"enabled\" type=\"checkbox\" " + (r.enabled ? "checked" : "") + "\u003eEnabled\u003c/label\u003e" + button("Remove", "type=\"button\" data-action=\"remove-rule\"") + "\u003c/div\u003e";
+}
+function settings() {
+  const s = {
+    workStart: 9,
+    workEnd: 17,
+    focusMinutes: 60,
+    workDays: [1, 2, 3, 4, 5],
+    ...state.data.settings
+  };
+  return heading("Settings", "Your profile, focus hours and priority inbox.", false) + appearanceSettings() + ("\u003cform id=\"settings-form\"\u003e\u003csection class=\"panel form\"\u003e\u003clabel\u003eYour name\u003cinput name=\"name\" value=\"" + esc(s.name) + "\" required maxlength=\"100\"\u003e\u003c/label\u003e\u003clabel\u003eCalendar ID\u003cinput name=\"calendarId\" value=\"" + esc(s.calendarId) + "\" required\u003e\u003c/label\u003e\u003clabel\u003eWork starts (hour)\u003cinput name=\"workStart\" type=\"number\" min=\"0\" max=\"23\" value=\"" + s.workStart + "\" required\u003e\u003c/label\u003e\u003clabel\u003eWork ends (hour)\u003cinput name=\"workEnd\" type=\"number\" min=\"1\" max=\"24\" value=\"" + s.workEnd + "\" required\u003e\u003c/label\u003e\u003clabel\u003eFocus block (minutes)\u003cselect name=\"focusMinutes\"\u003e" + options([30, 60, 90, 120], s.focusMinutes) + "\u003c/select\u003e\u003c/label\u003e\u003cdiv\u003e\u003clabel\u003eWork days\u003c/label\u003e\u003cdiv class=\"workdays\"\u003e" + ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((d, i) => "\u003clabel\u003e\u003cinput type=\"checkbox\" name=\"workDay\" value=\"" + i + "\" " + (s.workDays.includes(i) ? "checked" : "") + "\u003e" + d + "\u003c/label\u003e").join("") + "\u003c/div\u003e\u003c/div\u003e\u003clabel\u003eEmail lookback (days)\u003cselect name=\"lookbackDays\"\u003e" + options([7, 30, 90, 180], s.lookbackDays) + "\u003c/select\u003e\u003c/label\u003e\u003clabel\u003eUrgent within (days)\u003cinput name=\"urgentDays\" type=\"number\" min=\"0\" max=\"14\" value=\"" + s.urgentDays + "\" required\u003e\u003c/label\u003e\u003clabel class=\"check full\"\u003e\u003cinput name=\"importantIsUrgent\" type=\"checkbox\" " + (s.importantIsUrgent ? "checked" : "") + "\u003eTreat Gmail important / starred messages as urgent\u003c/label\u003e\u003c/section\u003e\u003csection class=\"panel\"\u003e\u003cdiv class=\"panel-top\"\u003e\u003ch2\u003eEmail topics\u003c/h2\u003e" + button("+ Add topic", "type=\"button\" data-action=\"add-rule\"") + "\u003c/div\u003e\u003cp class=\"info\"\u003eIf a sender is specified, a message must match both the sender and a keyword. Sender-only rules are allowed.\u003c/p\u003e\u003cdiv id=\"rules\"\u003e" + s.rules.map(rule).join("") + "\u003c/div\u003e\u003c/section\u003e\u003cdiv class=\"form-footer\"\u003e" + button("Save settings", "type=\"submit\"", true) + "\u003c/div\u003e\u003c/form\u003e\u003cp class=\"info\"\u003ePIN changes are made by the owner in the Apps Script editor. Your calendar and Gmail connection use the owner's authorized account.\u003c/p\u003e");
+}
+function render() {
+  if (!state.data || !state.token) return;
+  nav();
+  renderProfiles();
+  const views = {
+    Dashboard: dashboard,
+    Targets: targetsView,
+    Education: educationView,
+    Research: researchView,
+    AcademicForm: academicForm,
+    Tasks: listing,
+    Archive: listing,
+    Detail: detail,
+    Form: form,
+    Activities: activityList,
+    ActivityDetail: activityDetail,
+    ActivityForm: activityForm,
+    More: moreMenu,
+    Planner: planner,
+    Calendar: calendar,
+    Email: email,
+    Message: message,
+    Settings: settings
+  };
+  const previousScroll=$('.time-grid-scroll');
+  const scrollKey=state.page==='Calendar'?state.calendarView+':'+calendarBounds().start:'';
+  const savedScroll=previousScroll&&state.calendarScrollKey===scrollKey?{top:previousScroll.scrollTop,left:previousScroll.scrollLeft}:null;
+  $("#main").innerHTML = views[state.page]();
+  targetBacklink();
+  academicBacklink();
+  const timeline=$('.time-grid-scroll');
+  if(timeline){timeline.scrollTop=savedScroll?savedScroll.top:8*48;timeline.scrollLeft=savedScroll?savedScroll.left:0;state.calendarScrollKey=scrollKey;}
+
+}
+function upsert(t) {
+  const i = state.data.tasks.findIndex(x => x.id === t.id);
+  if (i < 0) state.data.tasks.push(t);else state.data.tasks[i] = t;
+  state.plan = null;
+  state.calendar = null;
+}
+async function openDetail(id) {
+  state.history = await rpc("getTaskHistory", id);
+  if (!state.history.length) throw new Error("Task not found.");
+  upsert(state.history[0]);
+  state.selected = id;
+  state.page = "Detail";
+  render();
+}
+async function loadCalendar() {
+  const r = calendarBounds();
+  state.calendarLoading = true;
+  state.calendarError = "";
+  if (state.page === "Calendar") render();
+  try {
+    const result = await rpc("getCalendarRange", r.start, r.end);
+    state.calendar = result;
+  } catch (e) {
+    if (state.token) state.calendarError = e.message;
+  } finally {
+    state.calendarLoading = false;
+    if (state.page === "Calendar") render();
+  }
+}
+async function loadMail(more = false) {
+  const data = await rpc("getPriorityEmails", more ? state.mail?.nextPageToken : "");
+  if (more && state.mail) {
+    const ids = new Set(state.mail.messages.map(m => m.id));
+    data.messages = [...state.mail.messages, ...data.messages.filter(m => !ids.has(m.id))];
+  }
+  state.mail = data;
+  render();
+}
+async function navigate(page) {
+  if(state.page==="Targets"&&state.targetDraft&&page!=="Targets"&&!confirm("Leave this target plan? Unsaved edits will be lost."))return;
+  if(state.page==="Targets"&&page!=="Targets")state.targetDraft=null;
+  closeProfiles();
+  if (["Form", "Settings", "ActivityForm", "AcademicForm"].includes(state.page) && page !== state.page && !confirm("Leave this page? Unsaved changes will be lost.")) return;
+  state.academicDraft=null;
+  if(["Education","Research"].includes(page)){state.academicSelected="";state.academicQuery="";}
+  state.page = page;
+  state.pageNo = 0;
+  notice();
+  render();
+  window.scrollTo(0, 0);
+  if(["Education","Research"].includes(page)){await academicReload();render();}
+  if(page === "Targets"){state.targets=await rpc("getTargets");state.data=await rpc("getBootstrap");render();}
+  if(page === "Activities"){state.data.activities=await rpc("getActivities");render();}
+  if (page === "Calendar") await loadCalendar();
+  if (page === "Email" && !state.mail) await loadMail();
+}
+document.addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (!b || b.disabled) return;
+  const d = b.dataset;
+  if(d.academic){busy(()=>academicAction(d));return;}
+  if(d.workView){state[d.workKind+"View"]=d.workView;try{localStorage.setItem("rd-view-"+d.workKind,d.workView);}catch(_){}state.pageNo=0;render();return;}
+  if(d.quick){busy(()=>quickTask(d));return;}
+  if(d.targetAction){busy(()=>targetAction(d));return;}
+  if (!Object.keys(d).length) return;
+  busy(async () => {
+    if (d.activity) {
+      state.activitySelected = d.activity;
+      state.page = "ActivityDetail";
+      render();
+      return;
+    }
+    if (d.editActivity) {
+      state.data.activities=await rpc("getActivities");
+      activityDraft(state.data.activities.find(a => a.id === d.editActivity));
+      return;
+    }
+    if (d.newTodo) {
+      draft({
+        activityId: d.newTodo
+      });
+      return;
+    }
+    if (d.activityTodos) {
+      state.activityFilter = d.activityTodos;
+      await navigate("Tasks");
+      return;
+    }
+    if (d.calView) {
+      await changeCalendar(d.calView);
+      return;
+    }
+    if (d.calDay) {
+      await changeCalendar(d.calOpenDay ? "Day" : null, d.calDay);
+      return;
+    }
+    if (d.calStep) {
+      const n = Number(d.calStep);
+      let day = state.calendarDay;
+      if (state.calendarView === "Month") {
+        const x = new Date(day.slice(0, 7) + "-01T00:00:00Z");
+        x.setUTCMonth(x.getUTCMonth() + n);
+        day = x.toISOString().slice(0, 10);
+      } else day = addDays(day, n * (state.calendarView === "Week" ? 7 : 1));
+      await changeCalendar(null, day);
+      return;
+    }
+    if (d.page) return navigate(d.page);
+    if (d.open) return openDetail(d.open);
+    if (d.edit) {
+      const h = await rpc("getTaskHistory", d.edit);
+      if (!h.length || h[0].archived) throw new Error("Task is unavailable.");
+      return draft({
+        ...h[0],
+        note: ""
+      });
+    }
+    if (d.mail) {
+      state.message = await rpc("getEmailDetail", d.mail);
+      state.page = "Message";
+      render();
+      return;
+    }
+    if (d.pager) {
+      state.pageNo += Number(d.pager);
+      render();
+      return;
+    }
+    if (d.book !== undefined) {
+      const block = state.plan.blocks[Number(d.book)];
+      block.requestId ||= crypto.randomUUID();
+      await rpc("bookFocus", block, block.requestId);
+      block.booked = true;
+      render();
+      notice("Focus session added to Google Calendar.");
+      return;
+    }
+    switch (d.action) {
+      case "new-activity":
+        activityDraft();
+        break;
+      case "cal-today":
+        await changeCalendar(null, state.data.today);
+        break;
+      case "boot":
+        await boot();
+        break;
+      case "new":
+        draft();
+        break;
+      case "overview":
+        await loadOverview();
+        break;
+      case "plan":
+        state.plan = await rpc("getWorkPlan");
+        render();
+        break;
+      case "calendar":
+        await loadCalendar();
+        break;
+      case "mail":
+        await loadMail();
+        break;
+      case "mail-more":
+        await loadMail(true);
+        break;
+      case "archive":
+      case "restore":
+        {
+          const t = current();
+          upsert(await rpc("archiveTask", t.id, t.version, d.action === "archive"));
+          state.page = d.action === "archive" ? "Archive" : "Tasks";
+          render();
+          break;
+        }
+      case "export":
+        {
+          const t = current();
+          upsert(await rpc("exportTaskToCalendar", t.id, t.version));
+          await openDetail(t.id);
+          notice("Deadline exported to Google Calendar.");
+          break;
+        }
+      case "from-email":
+        {
+          const m = state.message;
+          draft({
+            title: m.subject,
+            description: "Follow up on email from " + m.from,
+            sourceEmailId: m.id,
+            due: m.suggestedDue,
+            priority: m.urgent ? "Tinggi" : "Sedang",
+            next: "Review the email and decide the next action."
+          });
+          break;
+        }
+      case "archive-email":
+        {
+          const result = await rpc("archivePriorityEmail", state.message.id);
+          if (state.mail) state.mail.messages = state.mail.messages.filter(m => m.threadId !== result.threadId);
+          state.message = null;
+          state.page = "Email";
+          render();
+          notice("Conversation archived.");
+          break;
+        }
+      case "add-rule":
+        $("#rules").insertAdjacentHTML("beforeend", rule({
+          name: "",
+          sender: "",
+          words: "",
+          enabled: true
+        }));
+        break;
+      case "remove-rule":
+        b.closest(".rule").remove();
+        break;
+    }
+  });
+});
+document.addEventListener("change", e => {
+  if (e.target.id === "activity-filter") {
+    state.activityFilter = e.target.value;
+    state.pageNo = 0;
+    render();
+  }
+  if (e.target.id === "activity-scope") {
+    state.activityScope = e.target.value;
+    render();
+  }
+  if (e.target.id === "calendar-date" && e.target.validity.valid && e.target.value) busy(() => changeCalendar(null, e.target.value));
+  if (["field", "status", "topic"].includes(e.target.id)) {
+    state[e.target.id] = e.target.value;
+    state.pageNo = 0;
+    render();
+  }
+  if (e.target.id === "urgent") {
+    state.urgent = e.target.checked;
+    render();
+  }
+  if (e.target.id === "month") {
+    state.month = e.target.value;
+    state.calendar = null;
+    busy(loadCalendar);
+  }
+  if (e.target.name === "status" && e.target.value === "Selesai") {
+    $("#task-form [name=\"progress\"]").value = 100;
+    $("#task-form [name=\"remainingMinutes\"]").value = 0;
+  }
+});
+document.addEventListener("input", e => {
+  if (e.target.id === "activity-search") {
+    const pos = e.target.selectionStart;
+    state.activityQuery = e.target.value;
+    render();
+    $("#activity-search").focus();
+    $("#activity-search").setSelectionRange(pos, pos);
+  }
+  if (e.target.id === "search") {
+    const position = e.target.selectionStart;
+    state.query = e.target.value;
+    state.pageNo = 0;
+    render();
+    $("#search").focus();
+    $("#search").setSelectionRange(position, position);
+  }
+});
+document.addEventListener("submit", e => {
+  if (e.target.id === "activity-form") {
+    e.preventDefault();
+    const input = {
+      ...state.activityDraft,
+      ...Object.fromEntries(new FormData(e.target))
+    };
+    busy(async () => {
+      try {
+        const a = await rpc("saveActivity", input, state.activityRequestId);
+        const i = state.data.activities.findIndex(x => x.id === a.id);
+        if (i < 0) state.data.activities.push(a);else state.data.activities[i] = a;
+        state.activitySelected = a.id;
+        state.page = "ActivityDetail";
+        state.calendar = null;
+        render();
+        notice("Activity saved.");
+      } catch (e) {
+        if ($("#activity-error")) $("#activity-error").textContent = e.message;
+        throw e;
+      }
+    });
+  }
+  if (e.target.id === "task-form") {
+    e.preventDefault();
+    const raw = Object.fromEntries(new FormData(e.target));
+    const input = {
+      ...state.draft,
+      ...raw,
+      checklist: raw.checklist.split("\n").map(s => s.trim()).filter(Boolean).map(s => ({
+        done: /^\[x\]/i.test(s),
+        text: s.replace(/^\[[ x]\]\s*/i, "")
+      })),
+      links: raw.links.split("\n").filter(s => s.trim()).map(s => {
+        const at = s.indexOf("|");
+        return {
+          title: at < 0 ? s.trim() : s.slice(0, at).trim(),
+          url: at < 0 ? s.trim() : s.slice(at + 1).trim()
+        };
+      })
+    };
+    busy(async () => {
+      try {
+        const t = await rpc("saveTask", input, state.requestId);
+        upsert(t);
+        await openDetail(t.id);
+        notice("Task and history saved.");
+      } catch (err) {
+        if ($("#form-error")) $("#form-error").textContent = err.message;
+        throw err;
+      }
+    });
+  }
+  if (e.target.id === "settings-form") {
+    e.preventDefault();
+    const f = e.target,
+      input = {
+        ...Object.fromEntries(new FormData(f)),
+        version: state.data.settings.version,
+        importantIsUrgent: f.elements.importantIsUrgent.checked,
+        workDays: [...f.querySelectorAll("[name=\"workDay\"]:checked")].map(el => Number(el.value)),
+        rules: [...f.querySelectorAll(".rule")].map(r => Object.fromEntries([...r.querySelectorAll("[data-key]")].map(el => [el.dataset.key, el.type === "checkbox" ? el.checked : el.value])))
+      };
+    busy(async () => {
+      state.data.settings = await rpc("saveSettings", input);
+      state.mail = null;
+      state.plan = null;
+      state.calendar = null;
+      render();
+      notice("Settings saved.");
+    });
+  }
+});
+try {
+  sidebar(localStorage.getItem("rd-sidebar") === "1");
+} catch (e) {}
+if (typeof google !== "undefined" && google.script && google.script.run) {
+  window.__rdClientReady = true;
+  $("#unlock-button").disabled = false;
+  $("#client-status").textContent = "Ready · v2.8.1";
+} else {
+  $("#client-status").textContent = "Open the deployed Apps Script /exec URL. The Google connection is unavailable. · v2.8.1";
+}
+
+
+function appearanceSettings() {
+  return '\u003csection class="panel appearance">\u003cdiv>\u003ch2>Appearance\u003c/h2>\u003cp>Choose a theme for this browser. Changes apply immediately.\u003c/p>\u003c/div>\u003cdiv class="actions">'+['light','dark'].map(t=>'\u003cbutton type="button" class="button" data-theme-choice="'+t+'" aria-pressed="'+(document.documentElement.dataset.theme===t)+'">'+icon(t==='light'?'sun':'moon')+(t==='light'?'Light':'Dark')+'\u003c/button>').join('')+'\u003c/div>\u003c/section>';
+}
+function applyTheme(theme) {
+  theme=theme==='dark'?'dark':'light';
+  document.documentElement.dataset.theme=theme;
+  try{localStorage.setItem('rd-theme',theme);}catch(e){}
+  const toggle=$('#theme-toggle');
+  toggle.innerHTML=icon(theme==='dark'?'sun':'moon');
+  toggle.setAttribute('aria-label','Switch to '+(theme==='dark'?'light':'dark')+' mode');
+  toggle.setAttribute('aria-pressed',String(theme==='dark'));
+  document.querySelectorAll('[data-theme-choice]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.themeChoice===theme)));
+}
+function renderProfiles() {
+  ['profile','mobile-profile'].forEach(id=>{
+    const el=document.getElementById(id);
+    el.innerHTML='\u003cbutton type="button" class="profile-trigger" aria-label="Joni Prayogi profile" aria-expanded="false" aria-controls="'+id+'-menu">\u003cspan class="avatar">JP\u003c/span>\u003cspan class="profile-name">Joni Prayogi\u003c/span>\u003c/button>\u003cdiv id="'+id+'-menu" class="profile-menu" hidden>\u003cp>Joni Prayogi\u003c/p>'+button(icon('archive')+' Archive','data-page="Archive"')+button(icon('settings')+' Settings','data-page="Settings"')+'\u003c/div>';
+  });
+}
+function closeProfiles(restore=false) {
+  document.querySelectorAll('.profile-trigger[aria-expanded="true"]').forEach(b=>{b.setAttribute('aria-expanded','false');document.getElementById(b.getAttribute('aria-controls')).hidden=true;if(restore)b.focus();});
+}
+document.addEventListener('click',e=>{
+  const toggle=e.target.closest('#theme-toggle'), choice=e.target.closest('[data-theme-choice]'), profile=e.target.closest('.profile-trigger');
+  if(toggle)applyTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');
+  if(choice)applyTheme(choice.dataset.themeChoice);
+  if(profile){const expanded=profile.getAttribute('aria-expanded')==='true';closeProfiles();profile.setAttribute('aria-expanded',String(!expanded));document.getElementById(profile.getAttribute('aria-controls')).hidden=expanded;}
+  else if(!e.target.closest('.profile-menu'))closeProfiles();
+});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeProfiles(true);});
+applyTheme(document.documentElement.dataset.theme);
+
+function targetStats(t){
+  const all=state.data.tasks.filter(x=>(t.activityIds||[]).includes(x.activityId)&&x.status!=='Dibatalkan');
+  return {tasks:all,done:all.filter(x=>x.status==='Selesai').length,progress:all.length?Math.round(all.reduce((n,x)=>n+Number(x.progress||0),0)/all.length):0,overdue:all.filter(x=>open(x)&&x.due&&x.due<state.data.today).length};
+}
+function targetFields(t){return (t.status==='Active'?'':aiTargetFields(t))+'\u003clabel class="full">Target title\u003cinput name="title" required maxlength="200" placeholder="Start my doctoral study" value="'+esc(t.title)+'">\u003c/label>\u003clabel>Target type\u003cselect name="kind">'+options(['Doctoral study','Research publication','Custom target'],t.kind)+'\u003c/select>\u003c/label>\u003clabel>Start date\u003cinput name="start" type="date" required value="'+esc(t.start)+'">\u003c/label>\u003clabel>Target deadline\u003cinput name="due" type="date" required value="'+esc(t.due)+'">\u003c/label>\u003clabel class="full">Purpose & success criteria\u003ctextarea name="purpose" maxlength="2000" placeholder="What outcome would make this target successful?">'+esc(t.purpose)+'\u003c/textarea>\u003c/label>';}
+function targetsView(){
+  const draft=state.targetDraft,t=(state.targets||[]).find(x=>x.id===state.targetSelected);
+  if(draft&&draft.status==='Active')return heading('Edit target','Linked activities and tasks keep their own dates. Edit them from their details.',false)+'\u003cform id="target-plan-form" class="panel form">'+targetFields(draft)+'\u003cdiv class="form-footer full">'+button('Cancel','type="button" data-target-action="cancel"')+button('Save changes','type="submit"',true)+'\u003c/div>\u003c/form>';
+  if(draft){return heading(draft.stages?'Review your roadmap.':'Give your ambition a plan.','Review the suggested plan and verify official requirements and dates before committing.',false)+'\u003cform id="target-plan-form">\u003csection class="panel form">'+targetFields(draft)+'\u003c/section>'+ (draft.stages?draft.stages.map((s,i)=>'\u003csection class="panel target-stage" data-stage="'+i+'">\u003cdiv class="form">\u003clabel class="full">Milestone / activity\u003cinput name="stageTitle" required maxlength="200" value="'+esc(s.title)+'">\u003c/label>\u003clabel>Starts\u003cinput name="stageStart" type="date" required value="'+s.start+'">\u003c/label>\u003clabel>Milestone deadline\u003cinput name="stageDue" type="date" required value="'+s.due+'">\u003c/label>\u003c/div>'+s.tasks.map((x,j)=>'\u003cdiv class="target-step form" data-step="'+j+'">\u003clabel class="full">To-do\u003cinput name="stepTitle" required maxlength="200" value="'+esc(x.title)+'">\u003c/label>\u003clabel>Deadline\u003cinput name="stepDue" type="date" required value="'+x.due+'">\u003c/label>\u003clabel>Effort (minutes)\u003cinput name="minutes" type="number" min="1" max="60000" required value="'+x.minutes+'">\u003c/label>\u003clabel class="full">Next action\u003cinput name="next" maxlength="1000" value="'+esc(x.next)+'">\u003c/label>'+button('Remove task','type="button" data-target-action="remove" data-stage-index="'+i+'" data-step-index="'+j+'"')+'\u003c/div>').join('')+button('+ Add task','type="button" data-target-action="add" data-stage-index="'+i+'"')+'\u003c/section>').join(''):'')+'\u003cp class="info">'+(draft.stages?'Saving keeps a planned target. “Create activities & tasks” activates it after review. Edit dates later through the linked activity or task.':'AI sends only the target details and context in this form to Google Gemini. It does not read your email or other tasks. Dates are suggestions, not verified official deadlines.')+'\u003c/p>\u003cdiv class="form-footer">'+button('Cancel','type="button" data-target-action="cancel"')+button(draft.stages?'Save target plan':'Generate roadmap','type="submit"',true)+'\u003c/div>\u003c/form>';}
+  if(t){const s=targetStats(t);return heading(t.title,t.purpose||'Your outcome, broken into clear milestones.',false)+'\u003csection class="panel target-hero">\u003cdiv class="panel-top">\u003cspan class="pill">'+esc(t.status)+'\u003c/span>\u003csmall>'+date(t.start)+' → '+date(t.due)+'\u003c/small>\u003c/div>\u003ch2>'+s.progress+'% progress\u003c/h2>\u003cdiv class="track">\u003cdiv class="fill" style="width:'+s.progress+'%">\u003c/div>\u003c/div>\u003cp class="info">'+s.done+' / '+s.tasks.length+' to-dos completed · '+s.overdue+' overdue. Progress includes linked completed tasks, including archived completions; cancelled tasks are excluded.\u003c/p>\u003cdiv class="actions">'+(t.status!=='Active'?button(t.status==='Activating'?'Resume creating work':'Create activities & tasks','data-target-action="activate" data-target-id="'+esc(t.id)+'"',true):'')+targetControls(t)+button('All targets','data-target-action="back"')+'\u003c/div>\u003c/section>'+ (t.status==='Activating'?'\u003cp class="info">Creation may be incomplete. Resume safely to continue without duplicates.\u003c/p>':'')+t.stages.map((stage,i)=>{const a=state.data.activities.find(a=>a.id===(t.activityIds||[])[i]);return '\u003csection class="panel">\u003cdiv class="panel-top">\u003ch2>'+esc(a?a.title:stage.title)+'\u003c/h2>'+ (a?button('Open activity','data-activity="'+esc(a.id)+'"'):'')+'\u003c/div>\u003csmall>Milestone deadline: '+date(a?a.due:stage.due)+'\u003c/small>'+ (a?(s.tasks.filter(x=>x.activityId===a.id).map(x=>taskRow(x,true)).join('')||'\u003cp class="info">No linked to-dos.\u003c/p>'):stage.tasks.map(x=>'\u003carticle class="event">\u003cstrong>'+esc(x.title)+'\u003c/strong>\u003csmall>'+date(x.due)+' · '+x.minutes+' min\u003c/small>\u003cp>'+esc(x.next)+'\u003c/p>\u003c/article>').join(''))+'\u003c/section>';}).join('');}
+  return heading('Turn ambition into action.','A target connects your milestones, activities and individual to-dos.',false)+'\u003cdiv class="target-intro panel">\u003cdiv>\u003ch2>What would you like to achieve?\u003c/h2>\u003cp>Doctoral study, a research publication, or a target of your own.\u003c/p>\u003c/div>'+button('+ New target','data-target-action="new"',true)+'\u003c/div>\u003cdiv class="activity-grid">'+(state.targets||[]).map(t=>{const s=targetStats(t);return '\u003carticle class="panel target-card">\u003cdiv class="meta">'+icon('target')+esc(t.kind)+' · '+esc(t.status)+'\u003c/div>\u003ch2>'+esc(t.title)+'\u003c/h2>\u003cp>'+esc(t.purpose)+'\u003c/p>\u003csmall>Target date: '+date(t.due)+'\u003c/small>\u003cdiv class="track">\u003cdiv class="fill" style="width:'+s.progress+'%">\u003c/div>\u003c/div>\u003cdiv class="panel-top">\u003csmall>'+s.done+'/'+s.tasks.length+' completed · '+s.progress+'%\u003c/small>'+targetControls(t)+button('Open target','data-target-action="open" data-target-id="'+esc(t.id)+'"')+'\u003c/div>\u003c/article>';}).join('')+'\u003c/div>';
+}
+function readTargetForm(){
+  const form=$('#target-plan-form'),data=new FormData(form),t=Object.fromEntries(['title','kind','start','due','purpose','generator','context'].map(k=>[k,data.get(k)]));
+  Object.assign(t,{id:state.targetDraft.id,version:state.targetDraft.version,status:state.targetDraft.status});
+  if(state.targetDraft.status==='Active'){t.stages=state.targetDraft.stages;return t;}
+  if(state.targetDraft.stages)t.stages=Array.from(form.querySelectorAll('[data-stage]')).map(stage=>({title:stage.querySelector('[name=stageTitle]').value,start:stage.querySelector('[name=stageStart]').value,due:stage.querySelector('[name=stageDue]').value,tasks:Array.from(stage.querySelectorAll('[data-step]')).map(step=>({title:step.querySelector('[name=stepTitle]').value,next:step.querySelector('[name=next]').value,due:step.querySelector('[name=stepDue]').value,minutes:Number(step.querySelector('[name=minutes]').value)}))}));
+  return t;
+}
+async function targetAction(d){
+  if(d.targetAction==='edit'){const t=state.targets.find(x=>x.id===d.targetId);state.targetDraft=JSON.parse(JSON.stringify(t));state.targetRequest=crypto.randomUUID();}
+  if(d.targetAction==='delete'){const t=state.targets.find(x=>x.id===d.targetId);if(!confirm('Delete target "'+t.title+'"? Linked activities and tasks will be kept. The target will disappear from the workspace.'))return;await rpc('deleteTarget',t.id,t.version);state.targets=await rpc('getTargets');state.targetSelected='';notice('Target deleted. Linked work was kept.');}
+
+  if(d.targetAction==='new'){state.targetDraft={title:'',generator:'AI',context:'',kind:'Doctoral study',start:state.data.today,due:addDays(state.data.today,365),purpose:''};state.targetRequest=crypto.randomUUID();state.targetSelected='';}
+  if(d.targetAction==='cancel'){if(!confirm('Discard this unsaved target plan?'))return;state.targetDraft=null;}
+  if(d.targetAction==='back')state.targetSelected='';
+  if(d.targetAction==='return'){state.page='Targets';state.targetSelected=d.targetId;}
+  if(d.targetAction==='open')state.targetSelected=d.targetId;
+  if(d.targetAction==='add'||d.targetAction==='remove'){state.targetDraft=readTargetForm();const s=state.targetDraft.stages[Number(d.stageIndex)];if(d.targetAction==='add'){if(s.tasks.length>=6)throw Error('Maximum six tasks per milestone.');s.tasks.push({title:'',next:'',due:s.due,minutes:60});}else{if(s.tasks.length===1)throw Error('Keep at least one task per milestone.');s.tasks.splice(Number(d.stepIndex),1);}}
+  if(d.targetAction==='activate'){
+    try{let result;for(let i=0;i<9;i++){result=await rpc('activateTarget',d.targetId);notice('Creating milestone '+(result.stageCursor||0)+' of '+result.stages.length+'…');if(result.status==='Active')break;}if(result.status!=='Active')throw Error('Creation paused. Resume to finish.');}finally{if(state.token){state.targets=await rpc('getTargets');state.data=await rpc('getBootstrap');render();}}
+    notice('Activities and to-dos created. Update their dates and progress from the linked records.');
+  }
+  render();
+}
+document.addEventListener('submit',e=>{if(e.target.id!=='target-plan-form')return;e.preventDefault();busy(async()=>{const input=readTargetForm();if(!state.targetDraft.stages){notice(input.generator==='AI'?'AI is preparing your roadmap…':'Preparing template…');const result=await rpc(input.generator==='AI'?'generateTargetPlanAI':'generateTargetPlan',input);state.targetDraft={...result,generator:input.generator,context:input.context};notice('Roadmap ready. Review and edit before saving.');}else{const target=await rpc(input.id?'updateTarget':'saveTarget',input,state.targetRequest);state.targets=await rpc('getTargets');state.targetSelected=target.id;state.targetDraft=null;notice(input.id?'Target updated.':'Target plan saved. Review it, then create its activities and tasks.');}render();});});
+function targetBacklink(){
+  if(!['ActivityDetail','Detail'].includes(state.page))return;
+  const activity=state.page==='ActivityDetail'?state.activitySelected:state.data.tasks.find(t=>t.id===state.selected)?.activityId;
+  const target=(state.targets||[]).find(t=>(t.activityIds||[]).includes(activity));
+  if(target)$('#main').insertAdjacentHTML('afterbegin','\u003cdiv class="target-backlink">'+icon('target')+' Target: '+button(esc(target.title),'data-target-action="return" data-target-id="'+esc(target.id)+'"')+'\u003c/div>');
+}
+
+
+function aiTargetFields(t){return '\u003clabel>Roadmap generator\u003cselect name="generator" '+(t.stages?'disabled':'')+'>'+options(['AI','Template'],t.generator||'AI')+'\u003c/select>'+(t.stages?'\u003cinput type="hidden" name="generator" value="'+esc(t.generator||'Template')+'">':'')+'\u003c/label>\u003clabel class="full">Current situation & constraints\u003ctextarea name="context" maxlength="3000" placeholder="Current degree, research area, country or university, funding needs, language readiness, hours available per week…">'+esc(t.context||'')+'\u003c/textarea>\u003c/label>';}
+
+
+function targetControls(t){return t.status==='Activating'?'':button('Edit','data-target-action="edit" data-target-id="'+esc(t.id)+'"')+button('Delete','data-target-action="delete" data-target-id="'+esc(t.id)+'"');}
+function taskShortcuts(t){return '\u003cdiv class="quick-actions">'+button('Open','data-open="'+esc(t.id)+'"')+(!t.archived&&open(t)?button('✓ Done','data-quick="done" data-id="'+esc(t.id)+'" aria-label="Mark task complete"'):'')+button('Delete','data-quick="delete" data-id="'+esc(t.id)+'"')+'\u003c/div>';}
+async function quickTask(d){
+ const t=state.data.tasks.find(x=>x.id===d.id);if(!t)return;
+ if(d.quick==='delete'){if(!confirm('Delete "'+t.title+'"? It will be removed from the workspace. Existing Google Calendar events will remain.'))return;await rpc('deleteTask',t.id,t.version);}
+ else await rpc('saveTask',{...t,status:'Selesai',progress:100,remainingMinutes:0},crypto.randomUUID());
+ state.data=await rpc('getBootstrap');render();notice(d.quick==='delete'?'Task deleted.':'Task completed.');
+}
+function chosenView(kind){let view=state[kind+'View'];if(!view){try{view=localStorage.getItem('rd-view-'+kind);}catch(_){} }return ['list','table','cards','kanban'].includes(view)?view:(kind==='task'?'list':'cards');}
+function viewPicker(kind){const view=chosenView(kind);return '\u003cdiv class="work-views" role="group" aria-label="'+kind+' view">'+[['list','List'],['table','Table'],['cards','Cards'],['kanban','Kanban']].map(([id,label])=>button(label,'data-work-view="'+id+'" data-work-kind="'+kind+'" aria-pressed="'+(id===view)+'"',id===view)).join('')+'\u003c/div>';}
+function workActions(x,kind){return kind==='task'?taskShortcuts(x):'\u003cdiv class="quick-actions">'+button('Open','data-activity="'+esc(x.id)+'"')+button('Edit','data-edit-activity="'+esc(x.id)+'"')+button('+ To-do','data-new-todo="'+esc(x.id)+'"')+'\u003c/div>';}
+function workCard(x,kind){const progress=kind==='task'?x.progress:activitySummary(x.id).progress;return '\u003carticle class="panel work-card">\u003cdiv class="meta">'+icon(kind==='task'?'tasks':'activities')+esc(tr(x.field))+pill(x)+'\u003c/div>\u003ch3>'+esc(x.title)+'\u003c/h3>\u003cp>'+esc((kind==='task'?x.next:x.description)||'No description yet.')+'\u003c/p>\u003csmall>Due '+date(x.due)+' · '+progress+'%\u003c/small>\u003cdiv class="track">\u003cdiv class="fill" style="width:'+progress+'%">\u003c/div>\u003c/div>'+workActions(x,kind)+'\u003c/article>';}
+function workCollection(items,kind){
+ const view=chosenView(kind);if(!items.length)return '\u003cp class="empty">No matching '+(kind==='task'?'tasks':'activities')+'.\u003c/p>';
+ if(view==='table')return '\u003cdiv class="work-table-wrap" tabindex="0" role="region" aria-label="'+kind+' table">\u003ctable class="work-table">\u003ccaption>'+ (kind==='task'?'Tasks':'Activities')+'\u003c/caption>\u003cthead>\u003ctr>'+['Title','Status','Work area','Deadline','Progress','Actions'].map(h=>'\u003cth scope="col">'+h+'\u003c/th>').join('')+'\u003c/tr>\u003c/thead>\u003ctbody>'+items.map(x=>'\u003ctr>\u003cth scope="row">'+esc(x.title)+'\u003c/th>\u003ctd>'+pill(x)+'\u003c/td>\u003ctd>'+esc(tr(x.field))+'\u003c/td>\u003ctd>'+date(x.due)+'\u003c/td>\u003ctd>'+(kind==='task'?x.progress:activitySummary(x.id).progress)+'%\u003c/td>\u003ctd>'+workActions(x,kind)+'\u003c/td>\u003c/tr>').join('')+'\u003c/tbody>\u003c/table>\u003c/div>';
+ if(view==='kanban')return '\u003cp class="info">Grouped by status'+(kind==='task'?' · Showing this page of filtered tasks':'')+'. Use Open or Edit to change status.\u003c/p>\u003cdiv class="kanban-board">'+state.data.statuses.map(status=>{const group=items.filter(x=>x.status===status);return '\u003csection class="kanban-lane">\u003ch3>'+esc(tr(status))+' \u003cspan>'+group.length+'\u003c/span>\u003c/h3>'+group.map(x=>workCard(x,kind)).join('')+(!group.length?'\u003cp class="info">No items\u003c/p>':'')+'\u003c/section>';}).join('')+'\u003c/div>';
+ if(view==='list'&&kind==='task')return items.map(x=>taskRow(x,true)).join('');
+ return '\u003cdiv class="'+(view==='list'?'work-list':'activity-grid')+'">'+items.map(x=>workCard(x,kind)).join('')+'\u003c/div>';
+}
+
+// Education & Research — personal records, linked to the existing activity/task workflow.
+function academicRecords(type){return (state.academics?.records||[]).filter(x=>!type||x.type===type);}
+function academicFind(id){return academicRecords().find(x=>x.id===id);}
+function academicButton(label,action,id='',primary=false){return button(label,'type="button" data-academic="'+action+'" data-id="'+esc(id)+'"',primary);}
+function academicInput(name,label,value='',type='text',extra=''){return '\u003clabel>'+esc(label)+'\u003cinput name="'+name+'" type="'+type+'" value="'+esc(value)+'" '+extra+'>\u003c/label>';}
+function academicText(name,label,value='',extra=''){return '\u003clabel class="full">'+esc(label)+'\u003ctextarea name="'+name+'" '+extra+'>'+esc(value)+'\u003c/textarea>\u003c/label>';}
+function academicSelect(name,label,values,value){return '\u003clabel>'+esc(label)+'\u003cselect name="'+name+'">'+options(values,value)+'\u003c/select>\u003c/label>';}
+function academicLink(url,label){return url?'\u003ca class="button" href="'+esc(safeLink(url))+'" target="_blank" rel="noopener noreferrer">'+esc(label)+' ↗\u003c/a>':'';}
+function academicTable(headers,rows){return '\u003cdiv class="work-table-wrap" tabindex="0" role="region" aria-label="Academic records">\u003ctable class="work-table academic-table">\u003cthead>\u003ctr>'+headers.map(h=>'\u003cth scope="col">'+esc(h)+'\u003c/th>').join('')+'\u003c/tr>\u003c/thead>\u003ctbody>'+rows.map(row=>'\u003ctr>'+row.map(c=>'\u003ctd>'+c+'\u003c/td>').join('')+'\u003c/tr>').join('')+'\u003c/tbody>\u003c/table>\u003c/div>';}
+function academicStats(values){return '\u003cdiv class="academic-stats">'+values.map(([n,label])=>'\u003cdiv class="panel">\u003cstrong>'+esc(n)+'\u003c/strong>\u003csmall>'+esc(label)+'\u003c/small>\u003c/div>').join('')+'\u003c/div>';}
+function academicActions(x){return '\u003cdiv class="actions">'+academicButton('Edit','edit',x.id)+academicButton('Add to-do','todo',x.id,true)+academicButton('Delete','delete',x.id)+'\u003c/div>';}
+function academicLinked(x){const ids=x.type==='course'?[x.id,...academicRecords('assessment').filter(a=>a.courseId===x.id).map(a=>a.id)]:[x.id],tasks=state.data.tasks.filter(t=>ids.includes(t.academicSourceId)&&!t.archived),a=state.data.activities.find(a=>a.academicSourceId===(x.type==='assessment'?x.courseId:x.id));return '\u003csection class="panel">\u003cdiv class="panel-top">\u003ch2>Linked personal work\u003c/h2>'+(a?button('Open activity','data-activity="'+esc(a.id)+'"'):'')+'\u003c/div>\u003cp class="info">Use Add to-do to create your next action. Source dates and status are managed separately from linked work.\u003c/p>'+tasks.map(t=>taskRow(t)).join('')+(!tasks.length?'\u003cp>No linked to-dos yet.\u003c/p>':'')+'\u003c/section>';}
+function educationView(){
+ if(!state.academics)return heading('Pendidikan','Loading classes…',false)+academicButton('Load classes','reload');
+ const c=academicFind(state.academicSelected);if(c?.type==='course')return courseDetail(c);if(c?.type==='assessment')return assessmentDetail(c);
+ const all=academicRecords('course'),q=(state.academicQuery||'').toLowerCase(),list=all.filter(c=>(c.title+' '+c.code+' '+c.semester+' '+c.section).toLowerCase().includes(q)&&(!state.academicSemester||c.semester===state.academicSemester));
+ return heading('Pendidikan','Your classes, student assignments and assessment records.',false)+academicStats([[all.length,'classes'],[all.filter(c=>c.status==='Active').length,'active classes'],[all.reduce((n,c)=>n+c.students.length,0),'enrolments']])+academicQueuePanel(all.filter(c=>c.status==='Active'),false)+'\u003cdiv class="filters">'+academicButton('+ New class','new-course','',true)+'\u003cinput id="academic-search" aria-label="Search classes" placeholder="Search classes…" value="'+esc(state.academicQuery||'')+'">\u003cselect id="academic-semester" aria-label="Semester">\u003coption value="">All semesters\u003c/option>'+options([...new Set(all.map(c=>c.semester))],state.academicSemester||'')+'\u003c/select>\u003c/div>\u003cdiv class="activity-grid">'+list.map(c=>'\u003carticle class="panel work-card">\u003cdiv class="meta">'+icon('education')+esc(c.code)+' · '+esc(c.status)+'\u003c/div>\u003ch2>'+esc(c.title)+'\u003c/h2>\u003cp>'+esc(c.semester)+' · '+esc(c.section)+'\u003c/p>\u003csmall>'+c.students.length+' students · PIC: '+esc(c.pic||'Not set')+'\u003c/small>\u003cp>'+esc(c.schedule)+'\u003c/p>\u003csmall>'+academicGradingQueue([c],academicRecords('assessment'),state.data.today).assessments+' assessments awaiting grading\u003c/small>'+academicButton('Open class','open',c.id)+'\u003c/article>').join('')+'\u003c/div>'+(!list.length?'\u003cp class="empty">No matching classes. Create a class to begin.\u003c/p>':'');
+}
+function courseDetail(c){
+ const assessments=academicRecords('assessment').filter(a=>a.courseId===c.id),g=academicGradeSummary(c,assessments);
+ return heading(c.title,c.code+' · '+c.semester+' · '+c.section,false)+'\u003cdiv class="actions">'+academicButton('All classes','back')+academicButton('+ Assessment','new-assessment',c.id,true)+'\u003c/div>'+academicStats([[c.students.length,'students'],[g.weight+'%','assessment weight allocated'],[g.rows.filter(r=>r.final!==null).length,'complete final scores']])+academicQueuePanel([c],true)+'\u003csection class="panel">\u003ch2>Class information\u003c/h2>\u003cp>'+esc(c.status)+' · PIC: '+esc(c.pic||'Not set')+' · '+esc(c.picContact)+'\u003c/p>\u003cp>'+esc(c.schedule)+' · '+esc(c.room)+'\u003c/p>\u003cp class="pre">'+esc(c.notes)+'\u003c/p>'+academicLink(c.link,'Class materials / LMS')+academicActions(c)+'\u003c/section>\u003csection class="panel">\u003ch2>Assessments\u003c/h2>'+academicTable(['Title','Type','Student deadline','Grading deadline','Weight','Actions'],assessments.map(a=>[esc(a.title),esc(a.kind),date(a.due),date(a.gradeDue),a.weight+'%',academicButton('Open / grade','open',a.id)]))+(!assessments.length?'\u003cp class="info">Add assignments, quizzes, exams or projects.\u003c/p>':'')+'\u003c/section>\u003csection class="panel">\u003cdiv class="panel-top">\u003ch2>Gradebook\u003c/h2>'+academicButton('Download CSV','export-grades',c.id)+'\u003c/div>\u003cp class="info">Blank scores are missing, not zero. Final scores appear only when weights total 100% and every positive-weight component is graded. Weighted points show progress toward the final score, not an average of graded components.\u003c/p>'+academicTable(['Student ID','Name','Weighted points / 100','Graded weight','Missing components','Final / 100'],g.rows.map(r=>[esc(r.student.nim),esc(r.student.name),r.earned.toFixed(2),r.gradedWeight+'%',String(r.missing),r.final===null?'Incomplete':r.final.toFixed(2)]))+'\u003c/section>\u003csection class="panel">\u003ch2>Student roster\u003c/h2>'+academicTable(['Student ID','Name','Email'],c.students.map(s=>[esc(s.nim),esc(s.name),esc(s.email)]))+'\u003c/section>'+academicLinked(c);
+}
+function assessmentDetail(a){const c=academicFind(a.courseId),scored=Object.keys(a.scores).length;return heading(a.title,c.title+' · '+a.kind,false)+academicButton('Back to class','open',c.id)+academicStats([[a.weight+'%','weight'],[a.maxScore,'maximum raw score'],[scored+' / '+c.students.length,'students graded']])+'\u003csection class="panel">\u003cp>Student submission deadline: '+date(a.due)+' · Grading deadline: '+date(a.gradeDue)+'\u003c/p>\u003cp class="pre">'+esc(a.instructions)+'\u003c/p>'+academicLink(a.link,'Instructions / submissions')+academicActions(a)+'\u003cp class="info">Choose Edit to enter or update scores. This is your private record; no assignment or grade is sent to students.\u003c/p>'+academicTable(['Student ID','Name','Raw score','Percentage'],c.students.map(s=>[esc(s.nim),esc(s.name),a.scores[s.id]==null?'Not graded':String(a.scores[s.id]),a.scores[s.id]==null?'—':(a.scores[s.id]/a.maxScore*100).toFixed(2)+'%']))+'\u003c/section>'+academicLinked(a);}
+function researchView(){
+ if(!state.academics)return heading('Penelitian','Loading articles…',false)+academicButton('Load articles','reload');
+ const a=academicFind(state.academicSelected);if(a?.type==='article')return articleDetail(a);
+ const all=academicRecords('article'),q=(state.academicQuery||'').toLowerCase(),list=all.filter(a=>(a.title+' '+a.journal+' '+a.authors).toLowerCase().includes(q)&&(!state.researchStage||a.stage===state.researchStage));
+ const card=a=>'\u003carticle class="panel work-card">\u003csmall>'+esc(a.stage)+'\u003c/small>\u003ch3>'+esc(a.title)+'\u003c/h3>\u003cp>'+esc(a.journal||'Journal not selected')+'\u003c/p>\u003csmall>Due '+date(a.due)+' · PIC '+esc(a.pic||'Not set')+'\u003c/small>\u003cp>'+esc(a.next||'Define the next step.')+'\u003c/p>'+academicButton('Open article','open',a.id)+'\u003c/article>';
+ return heading('Penelitian','From preparation to publication, with a clear next step.',false)+academicStats([[all.length,'articles'],[all.filter(a=>['Submitted','Under review','Revision'].includes(a.stage)).length,'in editorial process'],[all.filter(a=>a.stage==='Published').length,'published']])+'\u003cdiv class="filters">'+academicButton('+ New article','new-article','',true)+'\u003cinput id="academic-search" aria-label="Search articles" placeholder="Search articles…" value="'+esc(state.academicQuery||'')+'">\u003cselect id="research-stage" aria-label="Article stage">\u003coption value="">All stages\u003c/option>'+options(state.academics.stages,state.researchStage||'')+'\u003c/select>'+academicButton(state.researchBoard?'Show cards':'Show pipeline','research-view')+'\u003c/div>'+(state.researchBoard?'\u003cp class="info">Scroll horizontally to explore all stages, or use the stage filter. Open an article to update its stage.\u003c/p>\u003cdiv class="kanban-board">'+state.academics.stages.filter(s=>!state.researchStage||state.researchStage===s).map(stage=>{const group=list.filter(a=>a.stage===stage);return '\u003csection class="kanban-lane">\u003ch3>'+esc(stage)+' · '+group.length+'\u003c/h3>'+group.map(card).join('')+(!group.length?'\u003cp>No articles\u003c/p>':'')+'\u003c/section>';}).join('')+'\u003c/div>':'\u003cdiv class="activity-grid">'+list.map(card).join('')+'\u003c/div>')+(!list.length?'\u003cp class="empty">No matching articles.\u003c/p>':'');
+}
+function articleDetail(a){return heading(a.title,a.stage+' · '+(a.journal||'Journal not selected'),false)+academicButton('All articles','back')+academicStats([[a.sections.filter(s=>s.status==='Done').length+' / '+a.sections.length,'sections complete'],[a.submissions.length,'submission / decision entries'],[date(a.due),'next deadline']])+'\u003csection class="panel">\u003ch2>Manuscript\u003c/h2>\u003cp>Authors: '+esc(a.authors||'Not set')+'\u003c/p>\u003cp>PIC: '+esc(a.pic||'Not set')+'\u003c/p>\u003cp>DOI: '+esc(a.doi||'Not set')+'\u003c/p>\u003cdiv class="actions">'+academicLink(a.link,'Open manuscript')+academicLink(a.journalLink,'Journal guidelines')+'\u003c/div>\u003cdiv class="callout">\u003ch3>Next action\u003c/h3>\u003cp>'+esc(a.next||'Not set')+'\u003c/p>\u003c/div>\u003cp class="pre">'+esc(a.notes)+'\u003c/p>'+academicActions(a)+'\u003c/section>\u003csection class="panel">\u003ch2>Writing & editing tracker\u003c/h2>'+academicTable(['Section / deliverable','PIC','Status'],a.sections.map(s=>[esc(s.title),esc(s.owner),esc(s.status)]))+'\u003c/section>\u003csection class="panel">\u003ch2>Submission & decision history\u003c/h2>\u003cp class="info">Record each submission or decision round, including resubmissions. Article stage is updated separately in Edit.\u003c/p>'+a.submissions.map(s=>'\u003carticle class="event">\u003ch3>'+esc(s.journal)+' · '+esc(s.decision)+'\u003c/h3>\u003cp>Manuscript ID: '+esc(s.manuscriptId||'Not set')+'\u003c/p>\u003cp>Submitted: '+date(s.submitted)+' · Decision: '+date(s.decisionDate)+' · Revision due: '+date(s.revisionDue)+'\u003c/p>\u003cp class="pre">'+esc(s.notes)+'\u003c/p>\u003c/article>').join('')+(!a.submissions.length?'\u003cp>No submission recorded yet.\u003c/p>':'')+'\u003c/section>'+academicLinked(a);}
+function academicForm(){
+ const x=state.academicDraft;let fields='';
+ if(x.type==='todo')fields=academicInput('title','Task title',x.title,'text','required maxlength="200"')+academicInput('due','Your deadline',x.due,'date')+academicInput('minutes','Remaining effort (minutes)',x.minutes,'number','min="1" max="60000" step="1" required')+academicText('next','Next action',x.next,'required maxlength="1500"')+'\u003cp class="info full">Creates a personal to-do in the source class/article activity. This does not send messages or change the source deadline.\u003c/p>';
+ if(x.type==='course')fields=academicInput('title','Course / class name',x.title,'text','required maxlength="200"')+academicInput('code','Course code',x.code)+academicInput('semester','Academic semester',x.semester,'text','required placeholder="2026/2027 — Semester 1"')+academicInput('section','Class / section',x.section)+academicSelect('status','Class status',['Planned','Active','Completed'],x.status)+academicInput('pic','Class PIC / representative',x.pic)+academicInput('picContact','PIC contact',x.picContact)+academicInput('schedule','Meeting schedule',x.schedule,'text','placeholder="Monday, 09:00–10:40"')+academicInput('room','Room / meeting location',x.room)+academicInput('link','LMS / class material URL',x.link,'url')+academicText('notes','Class notes',x.notes,'maxlength="4000"')+academicText('roster','Student roster — one student per line: Student ID | Name | Email (optional)',x.students.map(s=>[s.nim,s.name,s.email].join(' | ')).join('\n'),'rows="8"')+'\u003cp class="info full">Maximum 150 students. Student IDs preserve existing grades. To remove a student or change their ID, first clear their scores in every assessment.\u003c/p>';
+ if(x.type==='assessment'){
+  const c=academicFind(x.courseId);fields=academicInput('title','Assessment title',x.title,'text','required maxlength="200"')+academicSelect('kind','Assessment type',['Assignment','Quiz','Midterm','Final exam','Project','Participation'],x.kind)+academicInput('due','Student submission deadline',x.due,'date')+academicInput('gradeDue','Your grading deadline',x.gradeDue,'date')+academicInput('weight','Weight (%)',x.weight,'number','min="0" max="100" step="0.01" required')+academicInput('maxScore','Maximum raw score',x.maxScore,'number','min="1" max="10000" step="any" required')+academicInput('link','Instructions / submission folder URL',x.link,'url')+academicText('instructions','Instructions / rubric / grading notes',x.instructions,'maxlength="4000"')+'\u003csection class="full">\u003ch2>Scores\u003c/h2>\u003cp class="info">Leave blank for ungraded work. Enter 0 only for a genuine zero score. Changing the maximum score changes the percentage calculation.\u003c/p>'+academicTable(['Student ID','Name','Raw score'],c.students.map(s=>[esc(s.nim),esc(s.name),'\u003cinput type="number" step="any" min="0" data-student-score="'+esc(s.id)+'" aria-label="Score for '+esc(s.name)+'" value="'+esc(x.scores[s.id]??'')+'">']))+'\u003c/section>';
+ }
+ if(x.type==='article')fields=academicInput('title','Article title',x.title,'text','required maxlength="200"')+academicSelect('stage','Current stage',state.academics.stages,x.stage)+academicInput('authors','Authors / collaborators',x.authors)+academicInput('pic','Lead PIC',x.pic)+academicInput('journal','Target journal',x.journal)+academicInput('journalLink','Journal guidelines URL',x.journalLink,'url')+academicInput('link','Manuscript / research folder URL',x.link,'url')+academicInput('due','Next deadline',x.due,'date')+academicInput('doi','DOI',x.doi)+academicText('next','Next action',x.next,'maxlength="1500"')+academicText('notes','Research notes / blockers',x.notes,'maxlength="5000"')+'\u003csection class="full">\u003ch2>Writing & editing tracker\u003c/h2>'+x.sections.map((s,i)=>'\u003cdiv class="academic-subform form" data-section-row="'+i+'">'+academicInput('sectionTitle','Section / deliverable',s.title,'text','required maxlength="150"')+academicInput('sectionOwner','PIC',s.owner)+academicSelect('sectionStatus','Status',['Not started','Drafting','Reviewing','Done'],s.status)+button('Remove section','type="button" data-academic="remove-section" data-index="'+i+'"')+'\u003c/div>').join('')+academicButton('+ Add section','add-section')+'\u003c/section>\u003csection class="full">\u003ch2>Submission & decision history\u003c/h2>'+x.submissions.map((s,i)=>'\u003cdiv class="academic-subform form" data-submission-row="'+i+'">'+academicInput('submissionJournal','Journal',s.journal,'text','required maxlength="200"')+academicInput('manuscriptId','Manuscript ID',s.manuscriptId)+academicInput('submitted','Submission date',s.submitted,'date','required')+academicSelect('decision','Decision / status',['Submitted','Under review','Minor revision','Major revision','Accepted','Rejected','Withdrawn'],s.decision)+academicInput('decisionDate','Decision date',s.decisionDate,'date')+academicInput('revisionDue','Revision deadline',s.revisionDue,'date')+academicText('submissionNotes','Reviewer feedback / response plan',s.notes,'maxlength="1500"')+button('Remove entry','type="button" data-academic="remove-submission" data-index="'+i+'"')+'\u003c/div>').join('')+academicButton('+ Add submission / decision','add-submission')+'\u003c/section>';
+ return heading(x.type==='todo'?'Add personal to-do':(x.id?'Edit ':'New ')+({course:'class',assessment:'assessment',article:'article'}[x.type]),'Save your changes to update this personal workspace.',false)+'\u003cform id="academic-form" class="panel form">'+fields+'\u003cdiv class="form-footer full">'+academicButton('Cancel','cancel')+button(x.type==='todo'?'Create to-do':'Save changes','type="submit"',true)+'\u003c/div>\u003c/form>';
+}
+function readAcademicForm(){const f=$('#academic-form'),x={...state.academicDraft},data=Object.fromEntries(new FormData(f));
+ const keys={course:['title','code','semester','section','status','pic','picContact','schedule','room','link','notes'],assessment:['title','kind','due','gradeDue','weight','maxScore','link','instructions'],article:['title','stage','authors','pic','journal','journalLink','link','due','doi','next','notes'],todo:['title','due','minutes','next']}[x.type];keys.forEach(k=>x[k]=data[k]);
+ if(x.type==='course')x.students=String(data.roster||'').split('\n').filter(l=>l.trim()).map(line=>{const parts=line.split('|').map(s=>s.trim());if(parts.length<2||parts.length>3)throw Error('Use Student ID | Name | Email for each roster line.');return {nim:parts[0],name:parts[1],email:parts[2]||''};});
+ if(x.type==='assessment'){x.scores={};f.querySelectorAll('[data-student-score]').forEach(el=>{if(el.value!=='')x.scores[el.dataset.studentScore]=Number(el.value);});}
+ if(x.type==='article'){const value=(el,name)=>el.querySelector('[name='+name+']').value;x.sections=Array.from(f.querySelectorAll('[data-section-row]')).map(el=>({title:value(el,'sectionTitle'),owner:value(el,'sectionOwner'),status:value(el,'sectionStatus')}));x.submissions=Array.from(f.querySelectorAll('[data-submission-row]')).map(el=>({journal:value(el,'submissionJournal'),manuscriptId:value(el,'manuscriptId'),submitted:value(el,'submitted'),decision:value(el,'decision'),decisionDate:value(el,'decisionDate'),revisionDue:value(el,'revisionDue'),notes:value(el,'submissionNotes')}));}
+ return x;
+}
+async function academicReload(){state.academics=await rpc('getAcademics');state.data=await rpc('getBootstrap');}
+async function academicAction(d){
+ const action=d.academic,x=academicFind(d.id);
+ if(action==='reload'){await academicReload();render();return;}
+ if(action==='open'){if(!x){await academicReload();}const record=academicFind(d.id);if(!record)throw Error('The source record was deleted. Your linked work is still available.');state.academicSelected=record.id;state.page=record.type==='article'?'Research':'Education';}
+ if(action==='back')state.academicSelected='';
+ if(action==='research-view')state.researchBoard=!state.researchBoard;
+ if(action==='cancel'){if(!confirm('Discard unsaved changes?'))return;state.page=state.academicReturn;state.academicDraft=null;}
+ if(action==='delete'){if(!x)throw Error('Record not found.');if(!confirm('Delete "'+x.title+'"? '+(x.type==='course'?'Its roster, assessments and grades will disappear from this workspace. ':'')+'Linked activities and personal tasks will be kept.'))return;await rpc('deleteAcademic',x.id,x.version);await academicReload();state.academicSelected=x.type==='assessment'?x.courseId:'';notice('Record deleted. Linked personal work was kept.');}
+ if(action==='export-grades'){exportAcademicGrades(x);return;}
+ if(action==='new-course'||action==='new-article'||action==='new-assessment'||action==='edit'||action==='todo'){
+  state.academicReturn=state.page;state.academicRequest=crypto.randomUUID();
+  if(action==='edit'){state.academicDraft=JSON.parse(JSON.stringify(x));}
+  if(action==='new-course')state.academicDraft={type:'course',title:'',status:'Active',students:[]};
+  if(action==='new-assessment')state.academicDraft={type:'assessment',courseId:x.id,title:'',kind:'Assignment',weight:0,maxScore:100,scores:{}};
+  if(action==='new-article')state.academicDraft={type:'article',title:'',stage:'Idea',pic:'Joni Prayogi',sections:['Research question & references','Introduction','Methods','Results','Discussion','Abstract & references','Final editing & submission files'].map(title=>({title,owner:'',status:'Not started'})),submissions:[]};
+  if(action==='todo')state.academicDraft={type:'todo',sourceId:x.id,sourceVersion:x.version,title:x.type==='assessment'?'Grade: '+x.title:x.title,next:x.type==='assessment'?'Review submissions and record grades.':x.next||'Define and complete the next concrete step.',due:x.gradeDue||x.due||'',minutes:60};
+  state.page='AcademicForm';
+ }
+ if(['add-section','remove-section','add-submission','remove-submission'].includes(action)){
+  const draft=readAcademicForm();if(action==='add-section'){if(draft.sections.length>=20)throw Error('Maximum 20 sections.');draft.sections.push({title:'',owner:'',status:'Not started'});}
+  if(action==='remove-section')draft.sections.splice(Number(d.index),1);
+  if(action==='add-submission'){if(draft.submissions.length>=30)throw Error('Maximum 30 history entries.');draft.submissions.push({journal:draft.journal||'',manuscriptId:'',submitted:'',decision:'Submitted',decisionDate:'',revisionDue:'',notes:''});}
+  if(action==='remove-submission')draft.submissions.splice(Number(d.index),1);state.academicDraft=draft;
+ }
+ render();
+ if(action==='research-view'&&state.researchBoard){const board=$('.kanban-board'),first=board?.querySelector('.work-card');if(first){const lane=first.closest('.kanban-lane');board.scrollLeft=lane.offsetLeft-board.offsetLeft;}}
+}
+function exportAcademicGrades(c){
+ const assessments=academicRecords('assessment').filter(a=>a.courseId===c.id),g=academicGradeSummary(c,assessments),rows=[['Student ID','Name',...assessments.map(a=>a.title+' (raw / '+a.maxScore+')'),'Weighted points / 100','Graded weight (%)','Allocated weight (%)','Missing components','Final / 100'],...g.rows.map(r=>[r.student.nim,r.student.name,...assessments.map(a=>a.scores[r.student.id]??''),r.earned,r.gradedWeight,g.weight,r.missing,r.final??'Incomplete'])];
+ const cell=v=>'"'+String(v??'').replace(/^[=+\-@\t\r]/,"'$&").replace(/"/g,'""')+'"',blob=new Blob(['\ufeff'+rows.map(r=>r.map(cell).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='ruangdosen-grades.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),10000);
+}
+document.addEventListener('submit',e=>{if(e.target.id!=='academic-form')return;e.preventDefault();busy(async()=>{
+ const input=readAcademicForm(),isTask=input.type==='todo';let saved;
+ if(isTask)saved=await rpc('createAcademicTask',input.sourceId,input,state.academicRequest);else saved=await rpc('saveAcademic',input,state.academicRequest);
+ state.academicSelected=isTask?input.sourceId:saved.id;state.page=state.academicReturn;state.academicDraft=null;await academicReload();render();notice(isTask?'Personal to-do created in the linked activity.':'Changes saved.');
+});});
+document.addEventListener('input',e=>{if(e.target.id==='academic-search'){const pos=e.target.selectionStart;state.academicQuery=e.target.value;render();$('#academic-search').focus();$('#academic-search').setSelectionRange(pos,pos);}});
+document.addEventListener('change',e=>{if(e.target.id==='academic-semester'){state.academicSemester=e.target.value;render();}if(e.target.id==='research-stage'){state.researchStage=e.target.value;render();}});
+function academicBacklink(){
+ let source='';if(state.page==='Detail')source=current()?.academicSourceId;if(state.page==='ActivityDetail')source=state.data.activities.find(a=>a.id===state.activitySelected)?.academicSourceId;
+ if(source)$('#main').insertAdjacentHTML('afterbegin','\u003cdiv class="target-backlink">'+academicButton('Open Education / Research record','open',source)+'\u003c/div>');
+}
+
+function academicGradeSummary(course,assessments){
+ var total=assessments.reduce(function(n,a){return n+a.weight;},0);
+ return {weight:total,rows:course.students.map(function(s){var earned=0,gradedWeight=0,missing=0;
+  assessments.forEach(function(a){if(a.weight<=0)return;var score=a.scores[s.id];if(score==null){missing++;return;}earned+=score/a.maxScore*a.weight;gradedWeight+=a.weight;});
+  var complete=Math.abs(total-100)<0.000001&&missing===0;
+  return {student:s,earned:Math.round(earned*100)/100,gradedWeight:gradedWeight,missing:missing,final:complete?Math.round(earned*100)/100:null};
+ })};
+}
+
+function academicGradingQueue(courses,assessments,today){
+ var rows=[];courses.forEach(function(c){assessments.filter(function(a){return a.courseId===c.id;}).forEach(function(a){
+  var missing=c.students.filter(function(s){return a.scores[s.id]==null;}).length;
+  if(missing)rows.push({assessmentId:a.id,courseId:c.id,title:a.title,courseTitle:c.title,missing:missing,due:a.gradeDue||'',overdue:!!a.gradeDue&&a.gradeDue<today});
+ });});
+ rows.sort(function(a,b){return (a.due||'9999').localeCompare(b.due||'9999')||a.title.localeCompare(b.title);});
+ return {rows:rows,assessments:rows.length,missing:rows.reduce(function(n,r){return n+r.missing;},0),overdue:rows.filter(function(r){return r.overdue;}).length};
+}
+
+function academicQueuePanel(courses,detail){
+ const q=academicGradingQueue(courses,academicRecords('assessment'),state.data.today);
+ return '\u003csection class="panel grading-queue">\u003ch2>Grading queue'+(detail?'':' · Active classes')+'\u003c/h2>'+academicStats([[q.assessments,'assessments awaiting grading'],[q.missing,'missing student scores'],[q.overdue,'overdue grading deadlines']])+'\u003cp class="info">Counts are based on blank scores, including work not yet submitted. A score of 0 is already graded. Overdue uses your grading deadline, not the student submission deadline.\u003c/p>'+ (q.rows.length?academicTable(['Class','Assessment','Missing scores','Your grading deadline','Action'],q.rows.map(r=>[esc(r.courseTitle),esc(r.title),String(r.missing),date(r.due)+(r.overdue?' · Overdue':''),academicButton('Open / grade','open',r.assessmentId)])):'\u003cp>No ungraded assessments in these classes.\u003c/p>')+'\u003c/section>';
+}
+
+</script>

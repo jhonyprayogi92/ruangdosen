@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" role="img" aria-labelledby="title">
+  <title id="title">RuangDosen</title>
+  <rect width="36" height="36" rx="10" fill="#c65316"/>
+  <circle cx="18" cy="8" r="1.7" fill="white"/>
+  <path d="M7.5 13c4.6-2 7.7-1.2 10.5 1.1v12c-2.8-2.3-5.9-3.1-10.5-1.1V13Zm21 0c-4.6-2-7.7-1.2-10.5 1.1v12c2.8-2.3 5.9-3.1 10.5-1.1V13Z" fill="none" stroke="white" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M18 14v12" stroke="white" stroke-width="1.7" stroke-linecap="round"/>
+</svg>
